@@ -44,6 +44,7 @@ class CommandAdapter:
         self.pre_arm_stop = False
         self.last_motion_source = None
         self.verified_idle = False
+        self.verified_stopped_goal = None
         self.idle_status_paused = False
         self.bridge_allows_commands = False
         self.fault_reason = None
@@ -173,6 +174,9 @@ class CommandAdapter:
                              and message.get('session_state') == 'AWAITING_FIRST_ARM'
                              and message.get('requested_body') in (None, [0., 0.], (0., 0.)))
         self.verified_idle = verified_idle
+        self.verified_stopped_goal = (
+            message.get('managed_goal') if verified_idle and message.get('stop_verified') is True
+            and message.get('goal_open') is False else None)
         self.bridge_gid = publishers[0]
         self.last_status_at = received_at
         self.status_result('accepted')
@@ -424,6 +428,7 @@ def run_ros(session, source, diagnostics=False, *, stationary_check=False, lapto
                     ready=ready and not adapter.fault_reason, remote_clock=remote_clock,
                     remote_inhibited=ingress is not None and ingress.inhibited,
                     motion_enabled=not adapter.stationary_check,
+                    verified_stopped_goal=adapter.verified_stopped_goal,
                 ))
 
             node.create_timer(.04, observe, clock=Clock(clock_type=ClockType.STEADY_TIME))

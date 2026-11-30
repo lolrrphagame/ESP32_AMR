@@ -5,7 +5,8 @@ import unittest
 from amr_ros2_bridge_v3 import ProtocolError, State, Uart, ZERO
 from amr_ros2_bridge_v3_2 import BridgeV32
 from amr_ros2_bridge_v3_3 import (
-    CAPS, LOW_CAPS, STARTUP_TIMEOUT_S, UART_EVENTS, VERSION, VERSION_READ_ONLY, BridgeV33, UartDiagnostics,
+    CAPS, LOW_CAPS, STARTUP_TIMEOUT_S, UART_EVENTS, VERSION, VERSION_READ_ONLY,
+    BridgeV33, ManagedNavBridge, UartDiagnostics,
 )
 import test_amr_ground_control as ground
 from test_amr_ros2_bridge_v3 import Clock
@@ -123,7 +124,7 @@ class Bridge33Test(unittest.TestCase):
 
     def make_bridge(self, commissioning=None, bridge_class=BridgeV33):
         args = dict(monotonic=self.clock.now, wall_ns=self.clock.wall, report=lambda _: None)
-        if bridge_class == BridgeV33:
+        if issubclass(bridge_class, BridgeV33):
             args['sleep'] = self.advance
         source = 'commissioning' if commissioning else None
         self.bridge = bridge_class(Uart(self.serial, self.clock.now), commissioning, source, **args)
@@ -149,6 +150,48 @@ class Bridge33Test(unittest.TestCase):
         self.assertTrue(status['uart_link_ready'])
         self.assertEqual(status['uart_operational_errors'], 0)
         self.assertEqual(self.bridge.baseline, (self.serial.boot, (0, 0)))
+
+    def start_managed_goal(self):
+        bridge = self.make_bridge('ground', ManagedNavBridge)
+        bridge.start()
+        self.settle()
+        self.authorize()
+        self.tick(renew=True)
+        bridge.manage('authorize', deadline=self.clock.now() + 180.)
+        bridge.manage('open_goal', goal=1, deadline=self.clock.now() + 30.)
+        self.assertTrue(bridge.status()['goal_open'])
+        return bridge
+
+    def test_managed_stop_closes_admission_and_keeps_authorization(self):
+        bridge = self.start_managed_goal()
+        deadline = bridge.session_deadline
+        self.tick(renew=True)
+        self.motion()
+        bridge.manage('stop_goal', goal=1)
+        self.assertFalse(bridge.status()['goal_open'])
+        self.settle(renew=True)
+        self.assertTrue(bridge.status()['stationary_ready'])
+        arms = self.serial.log.count('ARM_CONT')
+        self.command()
+        self.tick(renew=True)
+        self.assertEqual(self.serial.log.count('ARM_CONT'), arms)
+        bridge.manage('open_goal', goal=2, deadline=self.clock.now() + 30.)
+        self.command(sent=bridge.source_cutoff)
+        self.tick(renew=True)
+        self.assertEqual(self.serial.log.count('ARM_CONT'), arms)
+        self.motion()
+        self.assertEqual(bridge.session_deadline, deadline)
+
+    def test_managed_goal_budget_expires_before_any_arm(self):
+        bridge = self.start_managed_goal()
+        for _ in range(310):
+            self.tick(dt=.1, renew=True)
+            if bridge.state == State.FAULT_LATCHED:
+                break
+        self.assertEqual(bridge.fault_reason, 'navigation goal execution budget expired')
+        bridge.manage('open_goal', goal=2, deadline=bridge.session_deadline)
+        self.command()
+        self.assert_no_motion_commands()
 
     def test_clean_cold_boot_is_read_only_with_five_confirmed_proofs(self):
         self.make_bridge().start()

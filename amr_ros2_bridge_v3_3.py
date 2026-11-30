@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """AMR Bridge V3.3 with UART safe startup for ROS 2 Humble."""
+import math
 import re
 import secrets
 import sys
@@ -7,7 +8,7 @@ import time
 from dataclasses import dataclass
 from functools import partial
 
-from amr_ros2_bridge_v3 import ProtocolError, State, ZERO
+from amr_ros2_bridge_v3 import DEADMAN_S, SESSION_STOP_MARGIN_S, ProtocolError, State, ZERO
 from amr_ros2_bridge_v3_2 import BridgeV32, main as commissioning_cli, run_ros as run_commissioning
 
 VERSION = 'VERSION PV=3.3 CAP=ARM_CONT,STICKY_FAULT,STATIONARY,BOOT_ID,SAFE_STARTUP'
@@ -214,6 +215,60 @@ class BridgeV33(BridgeV32):
 
 
 run_ros = partial(run_commissioning, bridge_class=BridgeV33)
+
+
+class ManagedNavBridge(BridgeV33):
+    """Grant one Goal at a time through the Pi supervisor's private channel."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.goal = 0
+        self.goal_deadline = None
+
+    def manage(self, command, goal=None, deadline=None):
+        if self.state == State.FAULT_LATCHED:
+            return
+        try:
+            self.check_session()
+            if command == 'stop_goal' and self.goal_deadline is not None and goal == self.goal:
+                self.goal_deadline = None  # Close admission before issuing UART STOP.
+                self.begin_stop('NAV2_GOAL_COMPLETE')
+                return
+            if not (self.state == State.READY and self.command_at is None and self.stop_verified
+                    and self.feedback.stationary and self.now() - self.feedback_at < DEADMAN_S):
+                raise ProtocolError('Navigation admission requires fresh stationary STOP')
+            self.require_authority()
+            if (type(deadline) not in (int, float) or not math.isfinite(deadline)
+                    or deadline <= self.now() + SESSION_STOP_MARGIN_S):
+                raise ProtocolError('Navigation authorization deadline invalid or expired')
+            if command == 'authorize' and self.session_deadline is None:
+                self.session_deadline = deadline
+            elif (command == 'open_goal' and self.session_deadline is not None
+                  and self.goal_deadline is None and goal == self.goal + 1
+                  and deadline <= self.session_deadline):
+                self.source_cutoff = self.wall_ns()
+                self.goal = goal
+                self.goal_deadline = deadline
+            else:
+                raise ProtocolError('Out-of-sequence navigation grant')
+        except (RuntimeError, OSError) as exc:
+            self.latch(str(exc))
+
+    def check_session(self):
+        now = self.now() + SESSION_STOP_MARGIN_S
+        if self.session_deadline is not None and now >= self.session_deadline:
+            raise ProtocolError('navigation authorization expired')
+        if self.goal_deadline is not None and now >= self.goal_deadline:
+            raise ProtocolError('navigation goal execution budget expired')
+
+    def command(self, components, stamp, info):
+        if self.goal_deadline is not None:
+            super().command(components, stamp, info)
+
+    def status(self):
+        result = super().status()
+        result.update(managed_goal=self.goal, goal_open=self.goal_deadline is not None)
+        return result
 
 
 def main():

@@ -513,7 +513,7 @@ def attach_bridge_link(node, executor, bridge, *, status_topic=STATUS_TOPIC,
 
 
 def run_ros(port, commissioning, source, duration, limits, diagnostics=False, *, bridge_class=BridgeV32,
-            observer=None, stationary_shutdown=False, startup=None):
+            observer=None, stationary_shutdown=False, startup=None, management=None):
     from amr_nav2_peer import public_domain
     domain = public_domain()
     if domain is not None and commissioning and source != 'nav2':
@@ -565,6 +565,8 @@ def run_ros(port, commissioning, source, duration, limits, diagnostics=False, *,
                         metrics.timer(LOOP_PERIOD_S, started)
                     if commissioning:
                         before_tick()
+                    if management is not None:
+                        management(bridge)
                     if joint_telemetry is not None and not joint_telemetry.process.is_alive():
                         bridge.latch('joint telemetry process exited')
                     previous = bridge.feedback
@@ -597,6 +599,8 @@ def run_ros(port, commissioning, source, duration, limits, diagnostics=False, *,
 
                 def on_command(msg, info):
                     before_tick()
+                    if management is not None:
+                        management(bridge)
                     try:
                         stamp = CommandStamp.from_header(msg.header)
                     except AuthorityError as exc:
