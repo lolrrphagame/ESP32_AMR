@@ -109,7 +109,7 @@ def clock_responder(link, channel, instance, clock):
                 pass
 
 
-def run(session, pi, library, tolerance, *, managed_goal=None, action='/navigate_to_pose'):
+def run(session, pi, library, tolerance, *, actions=('/navigate_to_pose',)):
     import rclpy
     from action_msgs.msg import GoalStatus, GoalStatusArray
     from rclpy.qos import qos_profile_action_status_default
@@ -136,15 +136,17 @@ def run(session, pi, library, tolerance, *, managed_goal=None, action='/navigate
     health = FeedbackWindow(tolerance)
     health.subscribe(node)
     instance = secrets.token_hex(16)
-    unresolved = []
+    unresolved = {}
 
-    def goals(msg):
-        unresolved[:] = [s for s in msg.status_list if s.status in
-                         (GoalStatus.STATUS_ACCEPTED, GoalStatus.STATUS_EXECUTING,
-                          GoalStatus.STATUS_CANCELING)]
+    def goals(message, action):
+        unresolved[action] = [state for state in message.status_list if state.status in
+                              (GoalStatus.STATUS_ACCEPTED, GoalStatus.STATUS_EXECUTING,
+                               GoalStatus.STATUS_CANCELING)]
 
-    node.create_subscription(GoalStatusArray, action + '/_action/status', goals,
-                             qos_profile_action_status_default)
+    for action in actions:
+        node.create_subscription(GoalStatusArray, action + '/_action/status',
+                                 lambda message, name=action: goals(message, name),
+                                 qos_profile_action_status_default)
     rx, tx = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
     rx.setblocking(False)
     tx.setblocking(False)
@@ -214,11 +216,11 @@ def run(session, pi, library, tolerance, *, managed_goal=None, action='/navigate
                 last_source = stamp.source
                 wheel_targets(values)
                 goal_at = 0
-                if len(unresolved) == 1 and unresolved[0].status == GoalStatus.STATUS_EXECUTING:
-                    info = unresolved[0].goal_info
-                    if managed_goal is None or bytes(info.goal_id.uuid).hex() == managed_goal():
-                        goal_at = info.stamp.sec * NS + info.stamp.nanosec
-                if managed_goal is not None and not goal_at and any(values):
+                current = [state for states in unresolved.values() for state in states]
+                if len(current) == 1 and current[0].status == GoalStatus.STATUS_EXECUTING:
+                    stamp_goal = current[0].goal_info.stamp
+                    goal_at = stamp_goal.sec * NS + stamp_goal.nanosec
+                if not goal_at and any(values):
                     continue
                 nonce, t2, received_at = challenge
                 if time.monotonic() - received_at >= DEADMAN_NS / NS:

@@ -151,47 +151,33 @@ class Bridge33Test(unittest.TestCase):
         self.assertEqual(status['uart_operational_errors'], 0)
         self.assertEqual(self.bridge.baseline, (self.serial.boot, (0, 0)))
 
-    def start_managed_goal(self):
+    def test_native_nav2_release_does_not_create_an_arm_budget(self):
         bridge = self.make_bridge('ground', ManagedNavBridge)
         bridge.start()
         self.settle()
         self.authorize()
         self.tick(renew=True)
-        bridge.manage('authorize', deadline=self.clock.now() + 180.)
-        bridge.manage('open_goal', goal=1, deadline=self.clock.now() + 30.)
-        self.assertTrue(bridge.status()['goal_open'])
-        return bridge
-
-    def test_managed_stop_closes_admission_and_keeps_authorization(self):
-        bridge = self.start_managed_goal()
-        deadline = bridge.session_deadline
-        self.tick(renew=True)
-        self.motion()
-        bridge.manage('stop_goal', goal=1)
-        self.assertFalse(bridge.status()['goal_open'])
-        self.settle(renew=True)
-        self.assertTrue(bridge.status()['stationary_ready'])
-        arms = self.serial.log.count('ARM_CONT')
-        self.command()
-        self.tick(renew=True)
-        self.assertEqual(self.serial.log.count('ARM_CONT'), arms)
-        bridge.manage('open_goal', goal=2, deadline=self.clock.now() + 30.)
-        self.command(sent=bridge.source_cutoff)
-        self.tick(renew=True)
-        self.assertEqual(self.serial.log.count('ARM_CONT'), arms)
-        self.motion()
-        self.assertEqual(bridge.session_deadline, deadline)
-
-    def test_managed_goal_budget_expires_before_any_arm(self):
-        bridge = self.start_managed_goal()
-        for _ in range(310):
+        bridge.manage('authorize')
+        self.assertTrue(bridge.navigation_authorized)
+        for _ in range(1850):
             self.tick(dt=.1, renew=True)
-            if bridge.state == State.FAULT_LATCHED:
-                break
-        self.assertEqual(bridge.fault_reason, 'navigation goal execution budget expired')
-        bridge.manage('open_goal', goal=2, deadline=bridge.session_deadline)
-        self.command()
+        self.assertTrue(bridge.status()['stationary_ready'])
+        self.assertIsNone(bridge.session_deadline)
         self.assert_no_motion_commands()
+
+    def test_native_goal_change_stops_before_admitting_new_motion(self):
+        from types import SimpleNamespace
+
+        bridge = self.make_bridge('ground', ManagedNavBridge)
+        bridge.goal_at = 100
+        bridge.command_at = self.clock.now()
+        calls = []
+        bridge.begin_stop = calls.append
+        self.assertFalse(bridge.admit_motion(SimpleNamespace(goal_at_ns=200, source_ns=300), True))
+        self.assertEqual(calls, ['NAV2_GOAL_CHANGED'])
+        self.assertFalse(bridge.admit_motion(SimpleNamespace(goal_at_ns=100, source_ns=301), False))
+        bridge.command_at = None
+        self.assertTrue(bridge.admit_motion(SimpleNamespace(goal_at_ns=200, source_ns=302), False))
 
     def test_clean_cold_boot_is_read_only_with_five_confirmed_proofs(self):
         self.make_bridge().start()

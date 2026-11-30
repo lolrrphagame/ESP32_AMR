@@ -63,6 +63,8 @@ class Limits:
 
 
 class BridgeV32(BridgeV31):
+    starts_arm_budget = True
+
     def __init__(self, uart, commissioning=None, source=None, duration=None, limits=Limits(), *, metrics=None, **kwargs):
         if commissioning not in (None, 'raised', 'ground') or (
                 commissioning is None and (source is not None or duration is not None)):
@@ -277,6 +279,9 @@ class BridgeV32(BridgeV31):
                 self.metrics.latest['timeout_age_s'] = age
             raise AuthorityError('ground authority clock proof missing or expired')
 
+    def admit_motion(self, stamp, active):
+        return True
+
     def command(self, components, stamp, info):
         if self.activation is None or self.state not in (*ACTIVE, State.READY):
             return
@@ -326,14 +331,16 @@ class BridgeV32(BridgeV31):
                 return
             if self.low_inhibited and not self.readmit(stamp.source_ns):
                 return
-            if active and directions(self.sent) != directions(self.limited):
-                self.begin_stop('DIRECTION_OR_DRIVEN_WHEEL_CHANGE')
-                return
             if self.pi_nav2:
                 remaining = stamp.health_until_ns - wall - CLOCK_OFFSET_NS
                 if remaining <= 0:
                     raise AuthorityError('navigation feedback expired')
                 age = max(age, DEADMAN_NS - remaining)
+            if not self.admit_motion(stamp, active):
+                return
+            if active and directions(self.sent) != directions(self.limited):
+                self.begin_stop('DIRECTION_OR_DRIVEN_WHEEL_CHANGE')
+                return
             self.command_at = self.now() - age / NS
         except (ValueError, RuntimeError, OSError) as exc:
             # Reject invalid numeric values without putting NaN/Inf on status JSON.
@@ -388,7 +395,7 @@ class BridgeV32(BridgeV31):
                 if not self.feedback.stationary:
                     raise ProtocolError('wheels moved before arming')
                 self.check_session()
-                if self.session_deadline is None:
+                if self.starts_arm_budget and self.session_deadline is None:
                     self.session_deadline = self.now() + self.duration
                 self.stop_verified = False
                 self.uart.exchange('ARM_CONT', 'OK ARMED CONT')

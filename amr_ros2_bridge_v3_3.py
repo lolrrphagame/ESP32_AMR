@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """AMR Bridge V3.3 with UART safe startup for ROS 2 Humble."""
-import math
 import re
 import secrets
 import sys
@@ -8,7 +7,7 @@ import time
 from dataclasses import dataclass
 from functools import partial
 
-from amr_ros2_bridge_v3 import DEADMAN_S, SESSION_STOP_MARGIN_S, ProtocolError, State, ZERO
+from amr_ros2_bridge_v3 import DEADMAN_S, ProtocolError, State, ZERO
 from amr_ros2_bridge_v3_2 import BridgeV32, main as commissioning_cli, run_ros as run_commissioning
 
 VERSION = 'VERSION PV=3.3 CAP=ARM_CONT,STICKY_FAULT,STATIONARY,BOOT_ID,SAFE_STARTUP'
@@ -218,56 +217,48 @@ run_ros = partial(run_commissioning, bridge_class=BridgeV33)
 
 
 class ManagedNavBridge(BridgeV33):
-    """Grant one Goal at a time through the Pi supervisor's private channel."""
+    """Gate the protected Nav2 writer behind a supervised operator release."""
+
+    starts_arm_budget = False
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.goal = 0
-        self.goal_deadline = None
+        self.navigation_authorized = False
+        self.goal_at = 0
 
-    def manage(self, command, goal=None, deadline=None):
+    def manage(self, command):
         if self.state == State.FAULT_LATCHED:
             return
         try:
-            self.check_session()
-            if command == 'stop_goal' and self.goal_deadline is not None and goal == self.goal:
-                self.goal_deadline = None  # Close admission before issuing UART STOP.
-                self.begin_stop('NAV2_GOAL_COMPLETE')
-                return
-            if not (self.state == State.READY and self.command_at is None and self.stop_verified
+            if not (command == 'authorize' and not self.navigation_authorized
+                    and self.state == State.READY and self.command_at is None and self.stop_verified
                     and self.feedback.stationary and self.now() - self.feedback_at < DEADMAN_S):
-                raise ProtocolError('Navigation admission requires fresh stationary STOP')
+                raise ProtocolError('Navigation release requires fresh stationary STOP')
             self.require_authority()
-            if (type(deadline) not in (int, float) or not math.isfinite(deadline)
-                    or deadline <= self.now() + SESSION_STOP_MARGIN_S):
-                raise ProtocolError('Navigation authorization deadline invalid or expired')
-            if command == 'authorize' and self.session_deadline is None:
-                self.session_deadline = deadline
-            elif (command == 'open_goal' and self.session_deadline is not None
-                  and self.goal_deadline is None and goal == self.goal + 1
-                  and deadline <= self.session_deadline):
-                self.source_cutoff = self.wall_ns()
-                self.goal = goal
-                self.goal_deadline = deadline
-            else:
-                raise ProtocolError('Out-of-sequence navigation grant')
+            self.source_cutoff = self.wall_ns()
+            self.navigation_authorized = True
         except (RuntimeError, OSError) as exc:
             self.latch(str(exc))
 
-    def check_session(self):
-        now = self.now() + SESSION_STOP_MARGIN_S
-        if self.session_deadline is not None and now >= self.session_deadline:
-            raise ProtocolError('navigation authorization expired')
-        if self.goal_deadline is not None and now >= self.goal_deadline:
-            raise ProtocolError('navigation goal execution budget expired')
-
     def command(self, components, stamp, info):
-        if self.goal_deadline is not None:
+        if self.navigation_authorized:
             super().command(components, stamp, info)
+
+    def admit_motion(self, stamp, active):
+        if stamp.goal_at_ns is None or not 0 < stamp.goal_at_ns <= stamp.source_ns:
+            raise ProtocolError('missing or invalid Nav2 goal timestamp')
+        if stamp.goal_at_ns < self.goal_at:
+            return False
+        if stamp.goal_at_ns > self.goal_at:
+            self.goal_at = stamp.goal_at_ns
+            if active or self.command_at is not None:
+                self.begin_stop('NAV2_GOAL_CHANGED')
+                return False
+        return True
 
     def status(self):
         result = super().status()
-        result.update(managed_goal=self.goal, goal_open=self.goal_deadline is not None)
+        result['navigation_authorized'] = self.navigation_authorized
         return result
 
 

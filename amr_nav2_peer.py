@@ -138,7 +138,7 @@ class PiIngress:
         if any(values) and (type(goal_at) is not int or goal_at - CLOCK_OFFSET_NS <= self.adapter.raw_cutoff
                             or goal_at > source):
             return
-        on_command(values, DDSStamp(source, receipt), health_until)
+        on_command(values, DDSStamp(source, receipt, goal_at), health_until)
 
 
 def public_domain():
