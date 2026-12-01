@@ -133,6 +133,15 @@ class PiNav2Test(unittest.TestCase):
                 self.assertTrue(self.bridge.stop_verified)
                 self.assertEqual(self.bridge.state, State.FAULT_LATCHED)
 
+    def test_clock_only_responses_cannot_keep_a_frozen_writer_alive(self):
+        self.ingress.accept(self.packet(), self.sample)
+        self.clock.seconds += .8
+        cmd = self.packet()
+        self.ingress.accept(['clock', cmd[1], cmd[2], None, cmd[4], cmd[5]], self.sample)
+        self.clock.seconds += .22
+        with self.assertRaisesRegex(AuthorityError, 'writer proof expired'):
+            self.ingress.poll(self.sample)
+
     def test_clock_step_and_writer_replacement_fault(self):
         self.ingress.accept(['ready', *self.packet()[1:6]], self.sample)
         cmd = self.packet()
@@ -164,8 +173,9 @@ class PiNav2Test(unittest.TestCase):
         self.driver.tick(.045)
         self.assertTrue(self.bridge.stop_verified)
         self.assertEqual(self.bridge.state, State.FAULT_LATCHED)
-        with self.assertRaisesRegex(AuthorityError, 'stale scan'):
-            self.ingress.accept(self.packet(health=4_000_000), self.sample)
+        with patch.object(self, 'sample') as sample:
+            self.ingress.accept(self.packet(health=4_000_000), sample)
+        sample.assert_not_called()
 
     def test_peer_rejects_datagram_from_another_session(self):
         def make_peer(session):
@@ -232,6 +242,9 @@ class FeedbackWindowTest(unittest.TestCase):
             self.assertEqual(set(health.failures(until)), {'scan', 'localization'})
             record('scan', wall)
             self.assertEqual(health.failures(until), ['localization'])
+            record('localization', wall - 508_500_000)
+            self.assertEqual(health.failures(wall), ['localization'])
+            self.assertIn('age_ms=508.5 limit_ms=500', health.describe('localization', wall))
             record('odom', wall - 281_000_000)
             self.assertIn('odom', health.failures(wall))
             record('scan', wall + 1)

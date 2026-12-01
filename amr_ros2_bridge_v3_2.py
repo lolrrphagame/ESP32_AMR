@@ -309,6 +309,13 @@ class BridgeV32(BridgeV31):
             receipt_limit = dds.source + (CLOCK_OFFSET_NS if self.pi_nav2 else 0)
             if not (stamp.source_ns <= stamp.receipt_ns <= receipt_limit and 0 <= age < DEADMAN_NS):
                 raise AuthorityError('stale original command or inconsistent adapter receipt stamp')
+            if any(components):
+                if self.pi_nav2:
+                    age = self.navigation_command_age(stamp, wall, age)
+                    if age is None:
+                        return
+                if not self.admit_motion(stamp, active):
+                    return
             self.last_source = stamp.source_ns
             self.last_stamp = stamp
             self.requested_body = (components[0], components[5])
@@ -331,13 +338,6 @@ class BridgeV32(BridgeV31):
                 return
             if self.low_inhibited and not self.readmit(stamp.source_ns):
                 return
-            if self.pi_nav2:
-                remaining = stamp.health_until_ns - wall - CLOCK_OFFSET_NS
-                if remaining <= 0:
-                    raise AuthorityError('navigation feedback expired')
-                age = max(age, DEADMAN_NS - remaining)
-            if not self.admit_motion(stamp, active):
-                return
             if active and directions(self.sent) != directions(self.limited):
                 self.begin_stop('DIRECTION_OR_DRIVEN_WHEEL_CHANGE')
                 return
@@ -347,6 +347,12 @@ class BridgeV32(BridgeV31):
             if self.requested_body and not all(map(math.isfinite, self.requested_body)):
                 self.requested_body = None
             self.latch(str(exc))
+
+    def navigation_command_age(self, stamp, wall, age):
+        remaining = stamp.health_until_ns - wall - CLOCK_OFFSET_NS
+        if remaining <= 0:
+            raise AuthorityError('navigation feedback expired')
+        return max(age, DEADMAN_NS - remaining)
 
     def readmit(self, source_ns):
         minimum = MIN_ACTIVE_RPM if self.zero_after_inhibit else REENTRY_RPM

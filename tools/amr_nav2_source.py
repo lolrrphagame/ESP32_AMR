@@ -227,7 +227,7 @@ def run(session, pi, library, tolerance, *, actions=('/navigate_to_pose',)):
                     continue
                 until = health.valid_until()
                 if any(values) and wall >= until:
-                    raise AuthorityError('stale feedback: ' + ', '.join(health.describe(k, wall) for k in health.failures(wall)))
+                    continue  # The Pi still enforces the last admitted feedback deadline.
                 link.send(['cmd', nonce, instance, owner, t2, clock.check(),
                            stamp.source, stamp.received, list(values), until, goal_at])
             except (AuthorityError, ValueError) as exc:

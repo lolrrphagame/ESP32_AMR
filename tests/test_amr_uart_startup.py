@@ -171,7 +171,7 @@ class Bridge33Test(unittest.TestCase):
 
         bridge = self.make_bridge('ground', ManagedNavBridge)
         bridge.authorization_cutoff = CLOCK_OFFSET_NS
-        early = SimpleNamespace(goal_at_ns=2 * CLOCK_OFFSET_NS, source_ns=10 * CLOCK_OFFSET_NS)
+        early = SimpleNamespace(goal_at_ns=2 * CLOCK_OFFSET_NS, source_ns=10 * CLOCK_OFFSET_NS, health_until_ns=20 * CLOCK_OFFSET_NS)
         self.assertFalse(bridge.admit_motion(early, False))
         early.goal_at_ns += 1
         self.assertTrue(bridge.admit_motion(early, False))
@@ -188,7 +188,7 @@ class Bridge33Test(unittest.TestCase):
         self.assertEqual(calls, ['NAV2_GOAL_CHANGED'])
         self.assertFalse(bridge.admit_motion(SimpleNamespace(goal_at_ns=100, source_ns=301), False))
         bridge.command_at = None
-        self.assertTrue(bridge.admit_motion(SimpleNamespace(goal_at_ns=200, source_ns=302), False))
+        self.assertTrue(bridge.admit_motion(SimpleNamespace(goal_at_ns=200, source_ns=302, health_until_ns=400), False))
 
     def test_clean_cold_boot_is_read_only_with_five_confirmed_proofs(self):
         self.make_bridge().start()

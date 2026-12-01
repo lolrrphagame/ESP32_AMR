@@ -50,13 +50,18 @@ class PiIngress:
         self.gid = None
         self.proof_at = None
         self.independent_proof_at = None
+        self.owner_proof_at = None
 
     def poll(self, on_command):
         now = self.adapter.now()
-        if self.proof_at is not None and now - self.proof_at >= CLOCK_PROOF_S:
+        owner_expired = (self.owner_proof_at is not None
+                         and now - self.owner_proof_at >= CLOCK_PROOF_S)
+        if owner_expired or (self.proof_at is not None and now - self.proof_at >= CLOCK_PROOF_S):
             if (self.motion_seen or not self.adapter.pre_arm_stop or self.adapter.idle_status_paused
                     or self.adapter.last_status_at is None or now - self.adapter.last_status_at >= DEADMAN_S):
-                raise AuthorityError('remote Nav2 clock proof expired')
+                clock_live = self.proof_at is not None and now - self.proof_at < CLOCK_PROOF_S
+                reason = 'writer' if owner_expired and clock_live else 'clock'
+                raise AuthorityError(f'remote Nav2 {reason} proof expired')
             if self.adapter.metrics:
                 self.adapter.metrics.event('remote_prearm_expiry')
                 self.adapter.metrics.latest['remote_motion_locked'] = True
@@ -64,7 +69,7 @@ class PiIngress:
                 print('Remote clock expired before ARM. Motion locked; cancel goals and start a new authorized session.',
                       file=sys.stderr, flush=True)
             self.inhibited = True
-            self.proof_at = None
+            self.proof_at = self.owner_proof_at = None
             self.pending.clear()
         if now >= self.next_probe:
             self.next_probe = now + .05
@@ -114,6 +119,7 @@ class PiIngress:
         if not isinstance(gid, str) or len(bytes.fromhex(gid)) != 24:
             raise AuthorityError('invalid remote DDS writer identity')
         self.owner = instance, gid
+        self.owner_proof_at = max(issued_at, self.owner_proof_at or issued_at)
         self.gid = tuple(bytes.fromhex(gid))
         if self.adapter.metrics:
             self.adapter.metrics.latest.update(
@@ -133,8 +139,11 @@ class PiIngress:
         if len(values) != 6 or not all(type(v) in (float, int) and math.isfinite(v) for v in values):
             raise AuthorityError('invalid remote Twist')
         wheel_targets(values)
-        if any(values) and (type(health_until) is not int or wall + CLOCK_OFFSET_NS >= health_until):
-            raise AuthorityError('stale scan, odometry or localization')
+        if any(values):
+            if type(health_until) is not int:
+                raise AuthorityError('invalid navigation feedback deadline')
+            if wall + CLOCK_OFFSET_NS >= health_until:
+                return  # A queued sample cannot extend the bridge's deadline.
         if any(values) and (type(goal_at) is not int or goal_at - CLOCK_OFFSET_NS <= self.adapter.raw_cutoff
                             or goal_at > source):
             return
