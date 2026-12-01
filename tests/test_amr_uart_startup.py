@@ -165,6 +165,17 @@ class Bridge33Test(unittest.TestCase):
         self.assertIsNone(bridge.session_deadline)
         self.assert_no_motion_commands()
 
+    def test_native_goal_requires_timestamp_after_release(self):
+        from types import SimpleNamespace
+        from amr_ground_protocol import CLOCK_OFFSET_NS
+
+        bridge = self.make_bridge('ground', ManagedNavBridge)
+        bridge.authorization_cutoff = CLOCK_OFFSET_NS
+        early = SimpleNamespace(goal_at_ns=2 * CLOCK_OFFSET_NS, source_ns=10 * CLOCK_OFFSET_NS)
+        self.assertFalse(bridge.admit_motion(early, False))
+        early.goal_at_ns += 1
+        self.assertTrue(bridge.admit_motion(early, False))
+
     def test_native_goal_change_stops_before_admitting_new_motion(self):
         from types import SimpleNamespace
 

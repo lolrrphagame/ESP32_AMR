@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass
 from functools import partial
 
+from amr_ground_protocol import CLOCK_OFFSET_NS
 from amr_ros2_bridge_v3 import DEADMAN_S, ProtocolError, State, ZERO
 from amr_ros2_bridge_v3_2 import BridgeV32, main as commissioning_cli, run_ros as run_commissioning
 
@@ -225,6 +226,7 @@ class ManagedNavBridge(BridgeV33):
         super().__init__(*args, **kwargs)
         self.navigation_authorized = False
         self.goal_at = 0
+        self.authorization_cutoff = None
 
     def manage(self, command):
         if self.state == State.FAULT_LATCHED:
@@ -235,7 +237,7 @@ class ManagedNavBridge(BridgeV33):
                     and self.feedback.stationary and self.now() - self.feedback_at < DEADMAN_S):
                 raise ProtocolError('Navigation release requires fresh stationary STOP')
             self.require_authority()
-            self.source_cutoff = self.wall_ns()
+            self.authorization_cutoff = self.source_cutoff = self.wall_ns()
             self.navigation_authorized = True
         except (RuntimeError, OSError) as exc:
             self.latch(str(exc))
@@ -247,6 +249,9 @@ class ManagedNavBridge(BridgeV33):
     def admit_motion(self, stamp, active):
         if stamp.goal_at_ns is None or not 0 < stamp.goal_at_ns <= stamp.source_ns:
             raise ProtocolError('missing or invalid Nav2 goal timestamp')
+        if (self.authorization_cutoff is not None
+                and stamp.goal_at_ns - CLOCK_OFFSET_NS <= self.authorization_cutoff):
+            return False
         if stamp.goal_at_ns < self.goal_at:
             return False
         if stamp.goal_at_ns > self.goal_at:
