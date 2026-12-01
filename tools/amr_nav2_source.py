@@ -2,8 +2,10 @@
 """Laptop source for the Pi-local Nav2 command adapter."""
 import argparse
 import ctypes as ct
+import fcntl
 import math
 import multiprocessing
+import os
 import socket
 import json
 import select
@@ -17,6 +19,31 @@ from amr_ground_protocol import (AuthorityError, CLOCK_OFFSET_NS, DDSStamp, DEAD
                                  SOURCE_TOPICS, WallClockGuard, command_qos, token_valid)
 from amr_nav2_peer import PeerSocket
 from amr_ros2_bridge_v3 import wheel_targets
+
+
+def is_web_goal(goal_id):
+    return bytes(goal_id.uuid).startswith(b'PBL4')
+
+
+def web_goal_owned(goal_id):
+    """Check a same-host task lease which the kernel removes on owner exit."""
+    token = bytes(goal_id.uuid)
+    if len(token) != 16 or not is_web_goal(goal_id):
+        return False
+    path = Path('/tmp') / f'my-amr-bringup-{os.getuid()}' / f'web-{token.hex()}'
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                stamp = os.pread(fd, 8, 0)
+                return len(stamp) == 8 and time.monotonic_ns() < int.from_bytes(stamp, 'big')
+            return False
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
 
 
 def valid_pose(position, rotation):
@@ -133,6 +160,7 @@ def run(session, pi, library, tolerance, *, actions=('/navigate_to_pose',)):
     topic = SOURCE_TOPICS['nav2']
     sub = reader.create_subscription(Twist, topic, lambda _: None, command_qos())
     values, stamps, writer = (ct.c_double * 6)(), (ct.c_int64 * 2)(), (ct.c_uint8 * 24)()
+    web_only = os.environ.get('AMR_WEB_CONTROL') == '1'
     health = FeedbackWindow(tolerance)
     health.subscribe(node)
     instance = secrets.token_hex(16)
@@ -220,16 +248,26 @@ def run(session, pi, library, tolerance, *, actions=('/navigate_to_pose',)):
                 if len(current) == 1 and current[0].status == GoalStatus.STATUS_EXECUTING:
                     stamp_goal = current[0].goal_info.stamp
                     goal_at = stamp_goal.sec * NS + stamp_goal.nanosec
-                if not goal_at and any(values):
-                    continue
+                if any(values):
+                    if ((web_only and (not goal_at or not web_goal_owned(current[0].goal_info.goal_id)))
+                            or (not web_only and goal_at and is_web_goal(current[0].goal_info.goal_id))):
+                        # Send a fresh authenticated neutral command. Killing the
+                        # web backend must stop even before a ROS cancel is processed.
+                        outgoing = [0.] * 6
+                    elif not goal_at:
+                        continue
+                    else:
+                        outgoing = list(values)
+                else:
+                    outgoing = list(values)
                 nonce, t2, received_at = challenge
                 if time.monotonic() - received_at >= DEADMAN_NS / NS:
                     continue
                 until = health.valid_until()
-                if any(values) and wall >= until:
+                if any(outgoing) and wall >= until:
                     continue  # The Pi still enforces the last admitted feedback deadline.
                 link.send(['cmd', nonce, instance, owner, t2, clock.check(),
-                           stamp.source, stamp.received, list(values), until, goal_at])
+                           stamp.source, stamp.received, outgoing, until, goal_at])
             except (AuthorityError, ValueError) as exc:
                 if fault is None:
                     fault = str(exc)

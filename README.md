@@ -7,8 +7,10 @@ ESP32 watchdog and the 5 RPM nonzero floor. The Pi4 Bridge records
 requested body velocity, requested/limited wheel RPM and measured RPM
 on entering the low-speed inhibit. Use the Laptop
 [AMR master acceptance report](https://github.com/lolrrphagame/my_amr/blob/phase6f1-bringup/docs/MASTER_ACCEPTANCE.md)
-for navigation, verified shutdown and rollback. This deployment updates
-the host Bridge Python only.
+for navigation, verified shutdown and rollback. Web-controlled native Goals carry an exact UUID with a same-host owner
+lock and monotonic deadline. The host source gates Twist admission and
+sends neutral commands after owner loss. The Bridge and ESP32 firmware
+keep all existing setpoint limits and watchdogs.
 
 
 For real Nav2 operation with the Pi-local Command Adapter, follow the [Phase 6D.10 deployment and terminal guide](docs/pi-local-nav2.md).
