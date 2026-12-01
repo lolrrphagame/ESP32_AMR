@@ -1,5 +1,16 @@
 # ESP32 AMR firmware and ROS 2 bridge
 
+## PBL4 Humble navigation deployment
+
+The managed Pi4 Bridge preserves UART STOP, the 230 ms command deadman,
+ESP32 watchdog and the 5 RPM nonzero floor. The Pi4 Bridge records
+requested body velocity, requested/limited wheel RPM and measured RPM
+on entering the low-speed inhibit. Use the Laptop
+[AMR master acceptance report](https://github.com/lolrrphagame/my_amr/blob/phase6f1-bringup/docs/MASTER_ACCEPTANCE.md)
+for navigation, verified shutdown and rollback. This deployment updates
+the host Bridge Python only.
+
+
 For real Nav2 operation with the Pi-local Command Adapter, follow the [Phase 6D.10 deployment and terminal guide](docs/pi-local-nav2.md).
 
 For the current firmware and Bridge V3.3, follow [Phase 4L.7B UART safe

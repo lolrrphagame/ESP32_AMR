@@ -329,6 +329,10 @@ class BridgeV32(BridgeV31):
                 return
             if any(raw and abs(rpm) < MIN_ACTIVE_RPM
                    for raw, rpm in zip(self.requested, self.limited)) or not any(self.limited):
+                if not self.low_inhibited and self.pi_nav2:
+                    self.report(f'LOW_SPEED_INHIBITED body={self.requested_body} '
+                                f'requested_rpm={self.requested} limited_rpm={self.limited} '
+                                f'measured_rpm={self.feedback.measured if self.feedback else None}')
                 self.low_inhibited = True
                 self.zero_after_inhibit = False
                 self.reentry = None
