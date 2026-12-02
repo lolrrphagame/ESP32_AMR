@@ -70,6 +70,34 @@ class NavigationTest(unittest.TestCase):
         self.send(self.drive)
         self.assertTrue(self.uart.running)
 
+    def test_scan_deadline_preserves_live_link_only_while_estop_is_monitored(self):
+        class Contact:
+            good = True
+
+            def healthy(self):
+                return self.good
+
+        self.bridge.estop = Contact()
+        self.send(ZERO_TWIST)
+        self.send(self.drive, remaining=.09)
+        epoch = self.bridge.epoch
+        self.advance(.10)
+        self.bridge.tick()
+        self.assertFalse(self.uart.running)
+        self.assertEqual(self.bridge.epoch, epoch)
+        self.assertTrue(self.bridge.status()['feedback_stop_ns'])
+        self.assertTrue(self.bridge.status()['command_link_live'])
+
+        self.bridge.estop.good = False
+        self.bridge.tick()
+        self.bridge.estop.good = True
+        self.advance(.25)
+        self.send(ZERO_TWIST)
+        self.send(self.drive)
+        self.assertEqual(self.bridge.state, State.FAULT_LATCHED)
+        self.assertFalse(self.bridge.status()['scan_resume_allowed'])
+        self.assertFalse(self.uart.running)
+
     def test_hardware_fault_requires_repair(self):
         self.send(ZERO_TWIST)
         self.send(self.drive)

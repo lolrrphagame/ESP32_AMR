@@ -9,19 +9,21 @@ from types import SimpleNamespace
 
 from amr_ground_protocol import (AuthorityError, CLOCK_OFFSET_NS, CommandStamp, DDSAgeError, DDSStamp,
                                  DEADMAN_NS, NS, STATUS_TOPIC, telemetry_qos)
-from amr_navigation_link import BRIDGE_NODE, MOTOR_TOPIC, SOURCE_NODE, VelocityReader, endpoint
-from amr_ros2_bridge_v3 import CPR, LOOP_PERIOD_S, MIN_ACTIVE_RPM, ProtocolError, State, directions
+from amr_navigation_link import BRIDGE_NODE, MOTOR_TOPIC, SOURCE_NODE, EstopContact, VelocityReader, endpoint
+from amr_ros2_bridge_v3 import CPR, DEADMAN_S, LOOP_PERIOD_S, MIN_ACTIVE_RPM, ProtocolError, State, directions
 from amr_ros2_bridge_v3_1 import exclusive_uart
 from amr_ros2_bridge_v3_2 import ACTIVE
 from amr_ros2_bridge_v3_3 import BridgeV33
 
 
 class NavigationBridge(BridgeV33):
-    def __init__(self, uart, *, stationary_only=False, **kwargs):
+    def __init__(self, uart, *, stationary_only=False, estop=None, **kwargs):
         # Reuse the continuous UART path, startup proof and RPM limiting.
         super().__init__(uart, commissioning=None if stationary_only else 'ground',
                          source=None if stationary_only else 'nav2', **kwargs)
         self.stationary_only = stationary_only
+        self.estop = estop
+        self.feedback_stop_ns = 0
         self.epoch = secrets.token_hex(16)
         self.writer = None
         self.link_until = None
@@ -40,11 +42,28 @@ class NavigationBridge(BridgeV33):
         if self.command_at is not None or self.state in ACTIVE:
             self.begin_stop(reason)
 
+    def latch(self, reason):
+        super().latch(reason)
+        self.command_at = self.motion_until = None
+
     def expire(self):
+        if self.state == State.FAULT_LATCHED:
+            return
         now = self.now()
         if ((self.link_until is not None and now >= self.link_until)
-                or (self.motion_until is not None and now >= self.motion_until)):
+                or (self.command_at is not None and now - self.command_at >= DEADMAN_S)):
             self.revoke('NAVIGATION_COMMAND_EXPIRED')
+        elif self.motion_until is not None and now >= self.motion_until:
+            if self.estop is None:
+                self.revoke('NAVIGATION_FEEDBACK_EXPIRED')
+            else:
+                self.feedback_stop_ns = self.wall_ns()
+                self.begin_stop('NAVIGATION_FEEDBACK_EXPIRED')
+
+    def check_estop(self):
+        if self.estop is not None and not self.estop.healthy():
+            self.latch('E-stop contact opened or changed state')
+        return self.state != State.FAULT_LATCHED
 
     def update_writer(self, writer):
         if writer != self.writer:
@@ -116,7 +135,7 @@ class NavigationBridge(BridgeV33):
             self.begin_stop('DIRECTION_OR_DRIVEN_WHEEL_CHANGE')
             return
         self.command_at = now - age / NS
-        self.motion_until = now + min(remaining, DEADMAN_NS - age) / NS
+        self.motion_until = now + remaining / NS
 
     def begin_stop(self, reason='PREFLIGHT'):
         self.motion_until = None
@@ -124,13 +143,13 @@ class NavigationBridge(BridgeV33):
 
     def send_velocity(self, starting):
         # ARM_CONT and Q consume part of the command deadline.
-        if self.motion_until is None or self.now() >= self.motion_until:
-            self.revoke('NAVIGATION_COMMAND_EXPIRED')
-            return
-        super().send_velocity(starting)
+        self.expire()
+        if self.command_at is not None and self.check_estop():
+            super().send_velocity(starting)
 
     def tick(self):
         try:
+            self.check_estop()
             self.expire()
             if self.stationary_only or self.state == State.FAULT_LATCHED:
                 super().tick()
@@ -144,7 +163,7 @@ class NavigationBridge(BridgeV33):
                 self.send_velocity(starting=False)
             elif self.state == State.READY and self.command_at is not None:
                 self.expire()
-                if self.command_at is None:
+                if self.command_at is None or not self.check_estop():
                     return
                 if not self.feedback.stationary:
                     raise ProtocolError('wheels moved before arming')
@@ -168,6 +187,8 @@ class NavigationBridge(BridgeV33):
             status_stamp_ns=self.wall_ns(),
             bridge_mode='stationary' if self.stationary_only else 'navigation',
             command_link_live=linked,
+            feedback_stop_ns=self.feedback_stop_ns,
+            scan_resume_allowed=self.estop is not None and self.state != State.FAULT_LATCHED,
             authority_state=('INHIBITED' if self.state == State.FAULT_LATCHED else
                              'OWNED' if linked and not self.stationary_only else 'DISABLED'),
             navigation_authorized=(linked
@@ -181,7 +202,7 @@ class NavigationBridge(BridgeV33):
         return status
 
 
-def run(port, library, stationary_only):
+def run(port, library, stationary_only, estop_gpio):
     import rclpy
     from geometry_msgs.msg import TwistStamped
     from rclpy.clock import Clock, ClockType
@@ -209,11 +230,13 @@ def run(port, library, stationary_only):
     executor.add_node(node)
     reader_node = rclpy.create_node('amr_motor_velocity_reader')
     try:
+        estop = EstopContact(estop_gpio) if estop_gpio else None
         reader = VelocityReader(reader_node, TwistStamped, MOTOR_TOPIC, library, stamped=True)
         joint_pub = node.create_publisher(JointState, '/joint_states', telemetry_qos())
         status_pub = node.create_publisher(String, STATUS_TOPIC, telemetry_qos())
         with exclusive_uart(port) as uart:
-            bridge = NavigationBridge(uart, stationary_only=stationary_only)
+            bridge = NavigationBridge(uart, stationary_only=stationary_only, estop=estop)
+
             def tick():
                 try:
                     bridge.update_writer(endpoint(reader_node, MOTOR_TOPIC, SOURCE_NODE))
@@ -256,5 +279,6 @@ if __name__ == '__main__':
     parser.add_argument('--port', required=True)
     parser.add_argument('--library', required=True)
     parser.add_argument('--stationary-only', action='store_true')
+    parser.add_argument('--estop-gpio', help='Monitored active-high E-stop safety contact, /dev/gpiochipN:offset')
     args = parser.parse_args()
-    raise SystemExit(run(args.port, args.library, args.stationary_only))
+    raise SystemExit(run(args.port, args.library, args.stationary_only, args.estop_gpio))

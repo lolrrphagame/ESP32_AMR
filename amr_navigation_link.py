@@ -17,11 +17,33 @@ SOURCE_NODE = 'amr_navigation_velocity'
 ZERO_TWIST = (0.,) * 6
 
 
-def endpoint(node, topic, name):
+def endpoint(node, topic, name, namespace='/'):
     writers = node.get_publishers_info_by_topic(topic)
-    if len(writers) == 1 and (writers[0].node_namespace, writers[0].node_name) == ('/', name):
+    if len(writers) == 1 and (writers[0].node_namespace, writers[0].node_name) == (namespace, name):
         return bytes(writers[0].endpoint_gid)
     return None
+
+
+class EstopContact:
+    """Watch the Pi input from the independently wired E-stop auxiliary contact."""
+
+    def __init__(self, device):
+        import gpiod
+
+        chip, separator, offset = device.rpartition(':')
+        if not separator or not chip.startswith('/dev/gpiochip') or not offset.isdecimal():
+            raise ValueError('E-stop GPIO must be /dev/gpiochipN:offset')
+        self.chip = gpiod.Chip(chip)
+        self.line = self.chip.get_line(int(offset))
+        self.line.request(consumer='amr-estop', type=gpiod.LINE_REQ_EV_BOTH_EDGES,
+                          flags=gpiod.LINE_REQ_FLAG_BIAS_PULL_DOWN)
+
+    def healthy(self):
+        # Latch even a press/release that happened entirely between two UART ticks.
+        if self.line.event_wait(sec=0):
+            self.line.event_read()
+            return False
+        return self.line.get_value() == 1
 
 
 @dataclass(frozen=True)
