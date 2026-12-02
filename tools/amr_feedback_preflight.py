@@ -8,7 +8,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tools.amr_nav2_source import FeedbackWindow
+from amr_navigation_link import FeedbackWindow
 from amr_ground_protocol import CLOCK_OFFSET_NS, WallClockGuard, metadata_executor
 
 

@@ -2,7 +2,6 @@
 """Laptop source for the Pi-local Nav2 command adapter."""
 import argparse
 import ctypes as ct
-import fcntl
 import math
 import multiprocessing
 import os
@@ -17,104 +16,9 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from amr_ground_protocol import (AuthorityError, CLOCK_OFFSET_NS, DDSStamp, DEADMAN_NS, NS,
                                  SOURCE_TOPICS, WallClockGuard, command_qos, token_valid)
+from amr_navigation_link import FeedbackWindow, is_web_goal, web_goal_owned
 from amr_nav2_peer import PeerSocket
 from amr_ros2_bridge_v3 import wheel_targets
-
-
-def is_web_goal(goal_id):
-    return bytes(goal_id.uuid).startswith(b'PBL4')
-
-
-def web_goal_owned(goal_id):
-    """Check a same-host task lease which the kernel removes on owner exit."""
-    token = bytes(goal_id.uuid)
-    if len(token) != 16 or not is_web_goal(goal_id):
-        return False
-    path = Path('/tmp') / f'my-amr-bringup-{os.getuid()}' / f'web-{token.hex()}'
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                stamp = os.pread(fd, 8, 0)
-                return len(stamp) == 8 and time.monotonic_ns() < int.from_bytes(stamp, 'big')
-            return False
-        finally:
-            os.close(fd)
-    except OSError:
-        return False
-
-
-def valid_pose(position, rotation):
-    return (all(math.isfinite(v) for v in (position.x, position.y, position.z))
-            and abs(sum(v * v for v in (rotation.x, rotation.y, rotation.z, rotation.w)) - 1.) < .01)
-
-
-class FeedbackWindow:
-    # Oldest scan/AMCL stamp: reported 256 ms scan time + 263 ms publication gap.
-    lifetime = dict(scan=520_000_000, localization=520_000_000, odom=300_000_000)
-
-    def __init__(self, amcl_tolerance):
-        self.stamps = dict(scan=0, odom=0, localization=0)
-        self.observed = {}
-        self.last_update = {}
-        self.interval_ms = {}
-        self.amcl_offset = round(amcl_tolerance * NS)
-
-    def record(self, key, header, offset=0, *, valid=True):
-        ns = header.stamp.sec * NS + header.stamp.nanosec - offset
-        self.observed[key] = ns
-        now = time.monotonic_ns()
-        if key in self.last_update:
-            self.interval_ms[key] = (now - self.last_update[key]) / 1e6
-        self.last_update[key] = now
-        if not valid or not 0 < ns <= time.time_ns():
-            self.stamps[key] = 0
-        else:
-            self.stamps[key] = ns
-
-    def scan(self, msg):
-        valid = msg.header.frame_id == 'laser_frame' and any(
-            math.isfinite(r) and msg.range_min <= r <= msg.range_max for r in msg.ranges)
-        self.record('scan', msg.header, valid=valid)
-
-    def odom(self, msg):
-        pose = msg.pose.pose
-        valid = (msg.header.frame_id == 'odom' and msg.child_frame_id == 'base_link'
-                 and valid_pose(pose.position, pose.orientation))
-        self.record('odom', msg.header, valid=valid)
-
-    def tf(self, msg):
-        for transform in msg.transforms:
-            if transform.header.frame_id == 'map' and transform.child_frame_id == 'odom':
-                self.record('localization', transform.header, self.amcl_offset,
-                            valid=valid_pose(transform.transform.translation, transform.transform.rotation))
-
-    def valid_until(self):
-        return min(self.deadline(key) for key in self.stamps)
-
-    def deadline(self, key):
-        return self.stamps[key] + self.lifetime[key] - CLOCK_OFFSET_NS
-
-    def failures(self, wall):
-        return [key for key in self.stamps if wall >= self.deadline(key)]
-
-    def describe(self, key, wall):
-        stamp = self.observed.get(key)
-        age = f'{(wall - stamp)/1e6:.1f}' if stamp else 'missing'
-        return (f'{key} valid={bool(self.stamps[key])} age_ms={age} limit_ms={(self.lifetime[key]-CLOCK_OFFSET_NS)/1e6:.0f} '
-                f'update_interval_ms={self.interval_ms.get(key, float("nan")):.1f}')
-
-    def subscribe(self, node, register=None):
-        from nav_msgs.msg import Odometry
-        from sensor_msgs.msg import LaserScan
-        from tf2_msgs.msg import TFMessage
-        from rclpy.qos import qos_profile_sensor_data
-        subscribe = register or node.create_subscription
-        for msg, topic, callback in ((LaserScan, '/scan', self.scan), (Odometry, '/odom', self.odom),
-                                     (TFMessage, '/tf', self.tf)):
-            subscribe(msg, topic, callback, qos_profile_sensor_data)
 
 
 def clock_responder(link, channel, instance, clock):

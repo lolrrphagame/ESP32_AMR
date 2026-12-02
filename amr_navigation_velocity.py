@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""Stop velocity and cancel affected native actions when feedback or ownership is lost."""
+import argparse
+import json
+import math
+import time
+
+from amr_ground_protocol import (AuthorityError, CLOCK_OFFSET_NS, CommandStamp, DDSStamp,
+                                 DEADMAN_NS, NS, STATUS_TOPIC, command_qos, token_valid)
+from amr_navigation_link import (BRIDGE_NODE, CONTROLLER_TOPIC, MOTOR_TOPIC, NAVIGATION_STATE,
+                                 SOURCE_NODE, ZERO_TWIST, FeedbackWindow, VelocityReader, endpoint,
+                                 is_web_goal, valid_pose, web_goal_owned)
+from amr_ros2_bridge_v3 import wheel_targets
+
+NAVIGATE = '/navigate_to_pose'
+ROUTE = '/navigate_through_poses'
+WAYPOINTS = '/follow_waypoints'
+FOLLOW_PATH = '/follow_path'
+ACTIONS = (NAVIGATE, ROUTE, WAYPOINTS, FOLLOW_PATH)
+ACCEPTED, EXECUTING, CANCELING = (1, 2, 3)
+
+
+def stamp_ns(stamp):
+    return stamp.sec * NS + stamp.nanosec
+
+
+class NavigationFeedback(FeedbackWindow):
+    lifetime = {**FeedbackWindow.lifetime, 'odom_tf': FeedbackWindow.lifetime['odom']}
+
+    def __init__(self, tolerance):
+        super().__init__(tolerance)
+        self.stamps['odom_tf'] = 0
+        self.invalid = {}
+        self.invalid_since_check = {}
+
+    def record(self, key, header, offset=0, *, valid=True):
+        stamp = stamp_ns(header.stamp) - offset
+        wall = time.time_ns()
+        # Wheel and LiDAR stamps originate on the Pi. AMCL publishes locally.
+        skew = 0 if key == 'localization' else CLOCK_OFFSET_NS
+        super().record(key, header, offset, valid=valid)
+        if valid and 0 < stamp <= wall + skew:
+            self.stamps[key] = stamp
+            self.invalid.pop(key, None)
+        else:
+            self.stamps[key] = 0
+            self.invalid[key] = (f'future timestamp ({(stamp - wall) / 1e6:.1f} ms)'
+                                 if valid and stamp > wall + skew else 'invalid sample')
+            self.invalid_since_check[key] = self.invalid[key]
+
+    def odom(self, msg):
+        pose = msg.pose.pose
+        twist = msg.twist.twist
+        valid = (msg.header.frame_id == 'odom' and msg.child_frame_id == 'base_link'
+                 and valid_pose(pose.position, pose.orientation)
+                 and all(math.isfinite(getattr(vector, axis))
+                         for vector in (twist.linear, twist.angular) for axis in 'xyz'))
+        self.record('odom', msg.header, valid=valid)
+        if not valid:
+            self.invalid['odom'] = (f'frames {msg.header.frame_id!r}/{msg.child_frame_id!r}'
+                                    if (msg.header.frame_id, msg.child_frame_id) != ('odom', 'base_link')
+                                    else 'nonfinite odometry or invalid quaternion')
+            self.invalid_since_check['odom'] = self.invalid['odom']
+
+    def tf(self, msg):
+        super().tf(msg)
+        for transform in msg.transforms:
+            if (transform.header.frame_id, transform.child_frame_id) == ('odom', 'base_link'):
+                self.record('odom_tf', transform.header,
+                            valid=valid_pose(transform.transform.translation, transform.transform.rotation))
+
+    def describe(self, key, wall):
+        text = super().describe(key, wall)
+        return f'{text} ({self.invalid[key]})' if key in self.invalid else text
+
+
+class GoalAdmission:
+    """Native status is used only to retire old motion and enforce the selected interface."""
+
+    def __init__(self, web_only):
+        self.web_only = web_only
+        self.cutoff = time.time_ns()
+        self.recovering = True
+
+    def recover(self, healthy, active, wall):
+        if not healthy:
+            self.recovering = True
+        if self.recovering and healthy and not any(active.values()):
+            self.cutoff = wall
+            self.recovering = False
+        return not self.recovering
+
+    def select(self, active):
+        roots = {name: entries for name, entries in active.items() if entries and name != FOLLOW_PATH}
+        if not roots:
+            return None, bool(active.get(FOLLOW_PATH))
+        if WAYPOINTS in roots and ROUTE not in roots:
+            # Native Waypoint Follower is the parent of its NavigateToPose goals.
+            roots.pop(NAVIGATE, None)
+        elif len(roots) != 1:
+            return None, True
+        name, entries = next(iter(roots.items()))
+        for entry in entries:
+            info = entry.goal_info
+            if stamp_ns(info.stamp) <= self.cutoff:
+                return None, True
+            if self.web_only:
+                if not web_goal_owned(info.goal_id):
+                    return None, True
+            elif is_web_goal(info.goal_id):
+                return None, True
+        if name == WAYPOINTS:
+            # The stock follower creates ordinary child IDs under the RViz owner.
+            # Web sends NavigateThroughPoses, whose UUID retains its backend lease.
+            if self.web_only or any(is_web_goal(entry.goal_info.goal_id) for entry in active.get(NAVIGATE, ())):
+                return None, True
+        executing = [entry for entry in entries if entry.status == EXECUTING]
+        if any(entry.status == CANCELING for entry in entries) or len(executing) != 1:
+            return None, False
+        return stamp_ns(executing[0].goal_info.stamp), False
+
+
+class NavigationVelocity:
+    def __init__(self, node, reader_node, library, tolerance, *, web_only, stationary_only):
+        from action_msgs.msg import GoalStatusArray
+        from action_msgs.srv import CancelGoal
+        from geometry_msgs.msg import Twist, TwistStamped
+        from lifecycle_msgs.msg import State, TransitionEvent
+        from lifecycle_msgs.srv import GetState
+        from rclpy.qos import qos_profile_action_status_default
+        from rclpy.time import Time
+        from std_msgs.msg import String
+        from tf2_ros import Buffer, TransformListener
+
+        self.node = node
+        self.reader = VelocityReader(reader_node, Twist, CONTROLLER_TOPIC, library)
+        self.publisher = node.create_publisher(TwistStamped, MOTOR_TOPIC, command_qos())
+        self.readiness = node.create_publisher(String, NAVIGATION_STATE, qos_profile_action_status_default)
+        self.twist_message, self.string_message = TwistStamped, String
+        self.feedback = NavigationFeedback(tolerance)
+        self.feedback.subscribe(node)
+        self.buffer = Buffer()
+        self.listener = TransformListener(self.buffer, node, spin_thread=False)
+        self.latest_time = Time()
+        self.web_only = web_only and not stationary_only
+        self.stationary_only = stationary_only
+        self.admission = GoalAdmission(self.web_only)
+        self.status = {}
+        self.drive = {}
+        self.epoch = None
+        self.bridge_writer = None
+        self.controller = None
+        self.last_motion = 0
+        self.last_controller_stamp = 0
+        self.last_publish = 0
+        self.last_reason = None
+        self.last_readiness = None
+        self.last_status_publish = 0.
+        self.next_cancel = 0
+        self.cancel_request = CancelGoal.Request
+        self.active_state = State.PRIMARY_STATE_ACTIVE
+        self.lifecycle = {}
+        self.lifecycle_pending = {}
+        self.lifecycle_request = GetState.Request
+        self.lifecycle_clients = {name: node.create_client(GetState, f'/{name}/get_state')
+                                  for name in ('controller_server', 'bt_navigator', 'waypoint_follower')}
+        for name in self.lifecycle_clients:
+            def transition(message, server=name):
+                self.lifecycle[server] = message.goal_state.id
+            node.create_subscription(TransitionEvent, f'/{name}/transition_event', transition, 10)
+        self.clients = {name: node.create_client(CancelGoal, name + '/_action/cancel_goal')
+                        for name in ACTIONS}
+        for name in ACTIONS:
+            node.create_subscription(GoalStatusArray, name + '/_action/status',
+                                     lambda msg, action=name: self.actions(action, msg),
+                                     qos_profile_action_status_default)
+        node.create_subscription(String, STATUS_TOPIC, self.bridge_status, command_qos())
+        node.create_timer(.02, self.tick)
+
+    def actions(self, name, message):
+        self.status[name] = [entry for entry in message.status_list
+                             if entry.status in (ACCEPTED, EXECUTING, CANCELING)]
+
+    def lifecycle_ready(self):
+        # Seed from GetState on discovery. Subsequent updates come from native transitions.
+        for name, client in self.lifecycle_clients.items():
+            pending = self.lifecycle_pending.get(name)
+            if not client.service_is_ready():
+                self.lifecycle.pop(name, None)
+                if pending is not None:
+                    pending.cancel()
+                    del self.lifecycle_pending[name]
+            elif pending is not None and pending.done():
+                result = pending.result()
+                if result is not None:
+                    self.lifecycle.setdefault(name, result.current_state.id)
+                del self.lifecycle_pending[name]
+            elif name not in self.lifecycle and pending is None:
+                self.lifecycle_pending[name] = client.call_async(self.lifecycle_request())
+        return all(self.lifecycle.get(name) == self.active_state for name in self.lifecycle_clients)
+
+    def bridge_status(self, message):
+        try:
+            status = json.loads(message.data)
+        except ValueError:
+            return
+        if (isinstance(status, dict) and token_valid(status.get('command_epoch'))
+                and type(status.get('status_stamp_ns')) is int):
+            self.drive = status
+
+    def cancel(self, active, now):
+        if now < self.next_cancel:
+            return
+        self.next_cancel = now + .25
+        for name, entries in active.items():
+            client = self.clients[name]
+            if client.service_is_ready():
+                for entry in entries:
+                    if entry.status != CANCELING:
+                        request = self.cancel_request()
+                        request.goal_info.goal_id = entry.goal_info.goal_id
+                        client.call_async(request)
+
+    def send(self, components, source, deadline):
+        now = time.time_ns()
+        stamp = CommandStamp(self.epoch, self.epoch, 'nav2', source, now, deadline)
+        message = self.twist_message()
+        message.header.stamp.sec, message.header.stamp.nanosec = divmod(now, NS)
+        message.header.frame_id = stamp.frame
+        (message.twist.linear.x, message.twist.linear.y, message.twist.linear.z,
+         message.twist.angular.x, message.twist.angular.y, message.twist.angular.z) = components
+        self.publisher.publish(message)
+        self.last_publish = now
+        self.last_motion = source if any(components) else 0
+
+    def tick(self):
+        wall, now = time.time_ns(), time.monotonic()
+        drive = self.drive
+        epoch = drive.get('command_epoch')
+        bridge_writer = endpoint(self.node, STATUS_TOPIC, BRIDGE_NODE)
+        bridge_age = wall - drive.get('status_stamp_ns', 0)
+        bridge_live = bridge_writer is not None and -CLOCK_OFFSET_NS <= bridge_age < DEADMAN_NS
+        controller = self.reader.local_writer('controller_server')
+        changed = ((self.epoch is not None and self.epoch != epoch)
+                   or (self.bridge_writer is not None and self.bridge_writer != bridge_writer)
+                   or (self.controller is not None and self.controller != controller))
+        self.epoch = epoch if bridge_live else None
+        self.bridge_writer, self.controller = bridge_writer, controller
+        active = {name: self.status.get(name, []) for name in ACTIONS}
+        failed = self.feedback.failures(wall)
+        problems = [self.feedback.describe(key, wall) for key in failed]
+        problems.extend(f'{key}: {reason}' for key, reason in self.feedback.invalid_since_check.items()
+                        if key not in failed)
+        self.feedback.invalid_since_check.clear()
+        if not self.buffer.can_transform('map', 'laser_frame', self.latest_time):
+            problems.append('TF map → laser_frame unavailable')
+        native_active = self.lifecycle_ready()
+        if not (native_active and controller and
+                all(client.service_is_ready() for client in self.clients.values())):
+            problems.append('Nav2 action or controller unavailable')
+        if not bridge_live or not drive.get('navigation_authorized') or changed:
+            problems.append('Motor Bridge unavailable or awaiting a fresh command link')
+        if self.stationary_only or drive.get('stationary_only'):
+            problems.append('Stationary-only bringup')
+        ready = self.admission.recover(not problems, active, wall)
+        goal, forbidden = self.admission.select(active) if ready else (None, True)
+        if forbidden:
+            self.cancel(active, now)
+
+        sample = self.reader.read()
+        sent = False
+        if self.epoch and goal is not None and sample and sample.gid == controller:
+            try:
+                stamp = DDSStamp.read(sample.info, time.time_ns())
+                wheel_targets(sample.components)
+            except (AuthorityError, ValueError):
+                pass
+            else:
+                if stamp.source > max(goal, self.admission.cutoff, self.last_controller_stamp):
+                    self.last_controller_stamp = stamp.source
+                    self.send(sample.components, stamp.source, self.feedback.valid_until())
+                    sent = True
+        if self.epoch and not sent and (goal is None or not self.last_motion
+                                       or wall - self.last_motion >= DEADMAN_NS - CLOCK_OFFSET_NS):
+            if self.last_motion or wall - self.last_publish >= 50_000_000:
+                stamp = time.time_ns()
+                self.send(ZERO_TWIST, stamp, stamp)
+        # During a normal controller stop (direction change or terminal zero),
+        # retain command transport but wait for measured STOP before idle readiness.
+        ready = ready and not forbidden and (bool(goal) or drive.get('stationary_ready') is True)
+        reason = ('Navigation ready' if ready else
+                  ', '.join(problems) or 'Waiting for measured STOP and native actions to retire')
+        changed_reason = reason != self.last_reason
+        if changed_reason and (ready or reason.split(' age_ms=')[0] !=
+                                           (self.last_reason or '').split(' age_ms=')[0]):
+            print(reason, flush=True)
+        self.last_reason = reason
+        safe_drive = drive if bridge_live else {}
+        fault = safe_drive.get('fault_latched', False)
+        if now - self.last_status_publish < .10 and self.last_readiness == (ready, fault):
+            return
+        self.last_status_publish = now
+        self.last_readiness = (ready, fault)
+        self.readiness.publish(self.string_message(data=json.dumps(dict(
+            ready=ready,
+            fault=fault,
+            reason=reason, web_control=self.web_only,
+            drive=safe_drive, sent_monotonic_ns=time.monotonic_ns(),
+        ))))
+
+
+def run(library, tolerance, web_only, stationary_only):
+    import rclpy
+    from rclpy.executors import ExternalShutdownException
+    from rclpy.utilities import get_rmw_implementation_identifier
+
+    if get_rmw_implementation_identifier() != 'rmw_fastrtps_cpp':
+        raise RuntimeError('Navigation command metadata requires rmw_fastrtps_cpp')
+    rclpy.init(args=[])
+    node = rclpy.create_node(SOURCE_NODE)
+    reader = rclpy.create_node('amr_controller_velocity_reader')
+    try:
+        NavigationVelocity(node, reader, library, tolerance, web_only=web_only,
+                           stationary_only=stationary_only)
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        reader.destroy_node()
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--library', required=True)
+    parser.add_argument('--amcl-tolerance', type=float, required=True)
+    parser.add_argument('--web-control', action='store_true')
+    parser.add_argument('--stationary-only', action='store_true')
+    args = parser.parse_args()
+    run(args.library, args.amcl_tolerance, args.web_control, args.stationary_only)

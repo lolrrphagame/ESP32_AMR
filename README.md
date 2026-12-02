@@ -2,18 +2,19 @@
 
 ## PBL4 Humble navigation deployment
 
-The managed Pi4 Bridge preserves UART STOP, the 230 ms command deadman,
-ESP32 watchdog and the 5 RPM nonzero floor. The Pi4 Bridge records
-requested body velocity, requested/limited wheel RPM and measured RPM
-on entering the low-speed inhibit. Use the Laptop
-[AMR master acceptance report](https://github.com/lolrrphagame/my_amr/blob/phase6f1-bringup/docs/MASTER_ACCEPTANCE.md)
-for navigation, verified shutdown and rollback. Web-controlled native Goals carry an exact UUID with a same-host owner
-lock and monotonic deadline. The host source gates Twist admission and
-sends neutral commands after owner loss. The Bridge and ESP32 firmware
-keep all existing setpoint limits and watchdogs.
+The Pi runs `amr_navigation_bridge.py` and the LiDAR. On the Laptop,
+Humble Nav2 sends velocity through `amr_navigation_velocity.py`, which
+checks feedback and controls admission for RViz or a live Web goal owner.
+Both hosts use one DDS domain. The Pi checks the DDS writer, original
+command stamp and current command epoch, and uses the existing V3.3 UART
+startup, 230 ms deadman, measured STOP and 5 RPM floor. Recoverable
+feedback loss retires the current task and permits a new native Goal
+when data and STOP verification return.
 
-
-For real Nav2 operation with the Pi-local Command Adapter, follow the [Phase 6D.10 deployment and terminal guide](docs/pi-local-nav2.md).
+See the [AMR quick start](https://github.com/lolrrphagame/my_amr/blob/phase6f1-bringup/QUICK_START.md)
+and the [master acceptance report](https://github.com/lolrrphagame/my_amr/blob/phase6f1-bringup/docs/MASTER_ACCEPTANCE.md).
+The [Pi-local adapter guide](docs/pi-local-nav2.md) describes the
+legacy commissioning and rollback path.
 
 For the current firmware and Bridge V3.3, follow [Phase 4L.7B UART safe
 startup](#phase-4l7b-uart-safe-startup). The V3.1 and V3.2 procedures below
