@@ -97,7 +97,7 @@ class CommandStamp:
     @property
     def frame(self):
         if self.health_until_ns is not None:
-            frame = f'amr-pi/{self.session}/{self.activation}/nav2/{self.source_ns}/{self.health_until_ns}'
+            frame = f'amr-pi/{self.session}/{self.activation}/{self.source}/{self.source_ns}/{self.health_until_ns}'
             return frame if self.goal_at_ns is None else f'{frame}/{self.goal_at_ns}'
         return f'amr-v3.2/{self.session}/{self.activation}/{self.source}/{self.source_ns}'
 
@@ -107,7 +107,7 @@ class CommandStamp:
         health_until = goal_at = None
         if len(parts) == 7 and parts[0] == 'amr-pi' and re.fullmatch(r'[0-9]{1,19}', parts[6]):
             goal_at = int(parts.pop())
-        if len(parts) == 6 and parts[0] == 'amr-pi' and parts[3] == 'nav2' and re.fullmatch(r'[0-9]{1,19}', parts[5]):
+        if len(parts) == 6 and parts[0] == 'amr-pi' and parts[3] in SOURCE_TOPICS and re.fullmatch(r'[0-9]{1,19}', parts[5]):
             health_until = int(parts.pop())
             parts[0] = 'amr-v3.2'
         if (len(parts) != 5 or parts[0] != 'amr-v3.2'

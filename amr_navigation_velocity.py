@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Gate Nav2 velocity and stop independently of the operator task lifecycle."""
 import argparse
+from hashlib import sha256
+from pathlib import Path
 import json
 import math
 import time
@@ -35,6 +37,24 @@ class NavigationFeedback(FeedbackWindow):
         self.invalid = {}
         self.invalid_since_check = {}
         self.scan_timing = None
+
+    def timed(self, callback, topic, msg, metadata):
+        callback(msg)
+        if topic == '/odom':
+            self.odom_timing = self.timing(msg.header, metadata)
+        elif topic == '/tf':
+            for transform in msg.transforms:
+                if (transform.header.frame_id, transform.child_frame_id) == ('odom', 'base_link'):
+                    self.odom_tf_timing = self.timing(transform.header, metadata)
+
+    @staticmethod
+    def timing(header, metadata):
+        source = metadata.get('source_timestamp', 0) if metadata else 0
+        received = metadata.get('received_timestamp', 0) if metadata else 0
+        if source > 0 and received > 0:
+            return ((source - stamp_ns(header.stamp)) / 1e6, (received - source) / 1e6,
+                    (time.time_ns() - received) / 1e6)
+        return None
 
     def scan_with_timing(self, msg, metadata):
         wall = time.time_ns()
@@ -90,6 +110,11 @@ class NavigationFeedback(FeedbackWindow):
         text = super().describe(key, wall)
         if key in self.invalid:
             return f'{text} ({self.invalid[key]})'
+        timing = getattr(self, key + '_timing', None)
+        if key in ('odom', 'odom_tf') and timing is not None:
+            production, dds, executor = timing
+            return (f'{text}, source_pipeline_ms={production:.1f}, DDS_ms={dds:.1f}, '
+                    f'executor_ms={executor:.1f}')
         if key == 'scan' and self.scan_timing is not None:
             scan, acquisition, dds, queue, receipt_age = self.scan_timing
             return (f'{text}, scan_time_ms={scan:.1f}, stamp_to_publish_ms={acquisition:.1f}, '
@@ -122,12 +147,15 @@ def native_goal(task, active):
 
 
 class NavigationVelocity:
-    def __init__(self, node, reader_node, executor, library, tolerance, *, web_only, stationary_only, rviz_owner=False):
+    def __init__(self, node, reader_node, executor, library, tolerance, *, web_only, stationary_only, rviz_owner=False, map_file=None):
         from action_msgs.msg import GoalStatusArray
         from action_msgs.srv import CancelGoal
         from geometry_msgs.msg import PolygonStamped, Twist, TwistStamped
         from lifecycle_msgs.msg import State, TransitionEvent
         from lifecycle_msgs.srv import GetState
+        from nav2_msgs.srv import IsPathValid
+        from nav_msgs.msg import Path as RosPath
+        from rclpy.qos import qos_profile_sensor_data
         from rclpy.qos import qos_profile_action_status_default
         from rclpy.time import Time
         from std_msgs.msg import String
@@ -142,7 +170,8 @@ class NavigationVelocity:
         def feedback_subscription(kind, topic, callback, qos):
             if topic == '/scan':
                 return executor.subscribe(node, kind, topic, self.feedback.scan_with_timing, qos)
-            return node.create_subscription(kind, topic, callback, qos)
+            return executor.subscribe(node, kind, topic,
+                                      lambda msg, info: self.feedback.timed(callback, topic, msg, info), qos)
 
         self.feedback.subscribe(node, feedback_subscription)
         # Humble publishes this after updating layers. Use the DDS publication
@@ -157,10 +186,27 @@ class NavigationVelocity:
         self.latest_time = Time()
         self.web_only = web_only and not stationary_only
         self.stationary_only = stationary_only
+        map_path = Path(map_file).resolve() if map_file else None
+        self.map_name = map_path.stem if map_path else None
+        self.map_id = sha256(str(map_path).encode()).hexdigest() if map_path else None
+        self.legacy_home_map = map_path == (Path.home() / 'dev_ws/maps/amr_home_trial_01.yaml').resolve()
         self.tasks = NavigationTasks(node, executor, web_only=self.web_only, rviz_owner=rviz_owner)
+        self.path_type = RosPath
+        self.path_task = None
+        self.global_path = None
+        self.path_check = None
+        self.path_service = node.create_client(IsPathValid, '/is_path_valid')
+        self.paths = {}
+        for raw, visual in (('/plan', '/amr/visualization/global_plan'),
+                            ('/received_global_plan', '/amr/visualization/local_plan')):
+            self.paths[raw] = node.create_publisher(RosPath, visual, qos_profile_action_status_default)
+            executor.subscribe(node, RosPath, raw, lambda msg, meta, topic=raw: self.path(topic, msg, meta),
+                               qos_profile_sensor_data)
         self.status = {}
         self.drive = {}
         self.epoch = None
+        self.last_bridge_epoch = None
+        self.command_link_down_at = None
         self.feedback_stop_ns = 0
         self.costmap_updates = dict.fromkeys(COSTMAPS, 0)
         self.bridge_writer = None
@@ -206,6 +252,52 @@ class NavigationVelocity:
                 if goal_id(entry.goal_info) == task.native_id:
                     task.native_status = {ACCEPTED: 'accepted', EXECUTING: 'executing',
                                           CANCELING: 'canceling'}[entry.status]
+
+    def clear_finished_paths(self):
+        task = self.tasks.task
+        if task is self.path_task:
+            return
+        self.path_task = task
+        self.global_path = None
+        empty = self.path_type()
+        empty.header.frame_id = 'map'
+        empty.header.stamp = self.node.get_clock().now().to_msg()
+        for publisher in self.paths.values():
+            publisher.publish(empty)
+
+    def path(self, topic, msg, metadata):
+        task = self.tasks.task
+        if task is None or task.phase != 'running' or not msg.poses:
+            return
+        source = metadata.get('source_timestamp', 0) if metadata else 0
+        if source <= task.dispatch_ns or stamp_ns(msg.header.stamp) < task.dispatch_ns:
+            return
+        self.clear_finished_paths()
+        self.paths[topic].publish(msg)
+        if topic == '/plan':
+            self.global_path = (task.dispatch_ns, msg)
+
+    def automatic_path_valid(self, task, now):
+        plan = self.global_path
+        if plan is None or plan[0] != task.dispatch_ns or not self.path_service.service_is_ready():
+            return None
+        pending = self.path_check
+        if pending and pending[0] is plan:
+            _, started, future = pending
+            if future.done() and now - started < .25:
+                result = future.result() if future.exception() is None else None
+                return result.is_valid if result is not None else None
+            if now - started < .25:
+                return None
+            future.cancel()
+        elif pending and not pending[2].done():
+            pending[2].cancel()
+        request = self.path_service.srv_type.Request(path=plan[1])
+        try:
+            self.path_check = (plan, now, self.path_service.call_async(request))
+        except (RuntimeError, ValueError):
+            self.path_check = None
+        return None
 
     def costmap_updated(self, name, metadata):
         source = metadata.get('source_timestamp', 0) if metadata else 0
@@ -282,10 +374,12 @@ class NavigationVelocity:
         bridge_age = wall - drive.get('status_stamp_ns', 0)
         bridge_live = bridge_writer is not None and -CLOCK_OFFSET_NS <= bridge_age < DEADMAN_NS
         controller = self.reader.local_writer('controller_server')
-        changed = ((self.epoch is not None and self.epoch != epoch)
+        changed = ((bridge_live and self.last_bridge_epoch is not None and self.last_bridge_epoch != epoch)
                    or (self.bridge_writer is not None and self.bridge_writer != bridge_writer)
                    or (self.controller is not None and self.controller != controller))
         self.epoch = epoch if bridge_live else None
+        if bridge_live:
+            self.last_bridge_epoch = epoch
         self.bridge_writer, self.controller = bridge_writer, controller
         active = {name: self.status.get(name, []) for name in ACTIONS}
         failed = self.feedback.failures(wall)
@@ -306,34 +400,47 @@ class NavigationVelocity:
         if stationary:
             problems.append('Stationary-only bringup')
         feedback_stop = drive.get('feedback_stop_ns', 0)
-        bridge_stopped = bridge_ok and feedback_stop != self.feedback_stop_ns and bool(feedback_stop)
-        self.feedback_stop_ns = feedback_stop
+        bridge_stopped = bridge_live and not changed and feedback_stop != self.feedback_stop_ns and bool(feedback_stop)
+        if bridge_live:
+            self.feedback_stop_ns = feedback_stop
         if bridge_stopped:
             keys = ', '.join(sorted(self.last_feedback_limits)) or 'unknown'
-            problems.append(f'Pi feedback deadline expired: {keys}')
+            details = '; '.join(self.feedback.describe(key, wall) for key in sorted(self.last_feedback_limits))
+            problems.append(f'Pi feedback deadline expired: {keys}' + (f' ({details})' if details else ''))
         task = self.tasks.task
         info, forbidden = native_goal(task, active)
         authority = bool(nav_ok and bridge_ok and not stationary and not forbidden)
+        if bridge_live:
+            if drive.get('command_link_live') is True:
+                self.command_link_down_at = None
+            elif self.command_link_down_at is None:
+                self.command_link_down_at = now
+        link_lost = (self.command_link_down_at is not None
+                     and now - self.command_link_down_at >= 2 * DEADMAN_NS / NS)
+        ownership_lost = (not nav_ok or changed or stationary or forbidden
+                          or bridge_writer is None or bridge_age >= 2 * DEADMAN_NS or link_lost
+                          or drive.get('fault_latched') is True)
+        if changed and drive.get('last_revoke_reason'):
+            problems.append(drive['last_revoke_reason'])
         feedback_ok = not (failed or invalid or not tf_ok or bridge_stopped)
         settled = drive.get('stationary_ready') is True and drive.get('stop_verified') is True
-        scan_only = (tf_ok and not invalid and set(failed) <= {'scan', 'localization'}
-                     and (not bridge_stopped or bool(self.last_feedback_limits)
-                          and self.last_feedback_limits <= {'scan', 'localization'}))
-        if 'localization' in failed:
-            scan_only = scan_only and abs(self.feedback.stamps['localization']
-                                          - self.feedback.stamps['scan']) <= CLOCK_OFFSET_NS
-        auto = scan_only and drive.get('scan_resume_allowed') is True
+        auto = bridge_live and drive.get('scan_resume_allowed') is True and not invalid
+        # Only a diagnosed sensor interruption can initiate automatic recovery.
+        auto_pause = auto and (not feedback_ok)
         execution = ()
         if info and all(entry.status != CANCELING for entries in active.values() for entry in entries):
             components = (active[NAVIGATE], active[FOLLOW_PATH]) if task.kind == WAYPOINTS else (
                 active[FOLLOW_PATH],)
             if all(len(entries) == 1 and entries[0].status == EXECUTING for entries in components):
                 execution = tuple(goal_id(entries[0].goal_info) for entries in components)
-        if not authority:
+        if ownership_lost:
             self.tasks.block(', '.join(problems) or 'Navigation authority lost')
             self.cancel(active, now)
-        elif not feedback_ok:
-            self.tasks.pause(', '.join(problems), now, allow_auto=auto, execution=execution)
+        elif not (authority and feedback_ok):
+            # A post-STOP readiness flap on the same live link is not revocation.
+            self.tasks.pause(', '.join(problems), now,
+                             allow_auto=(auto_pause or bool(task and task.auto and auto)),
+                             execution=execution)
         invalid.clear()
 
         costmap = self.costmap_stamp(wall) if task and task.phase != 'running' else 0
@@ -343,10 +450,16 @@ class NavigationVelocity:
             now, wall, safe=authority and scan_tf, automatic=auto, settled=settled,
             costmap=costmap, active=active, scan=self.feedback.stamps['scan'], execution=execution)
 
+        path_ok = True
+        if task is not None and (resume_after or task.validate_restart_path):
+            path_ok = self.automatic_path_valid(task, now) if authority and feedback_ok else None
+            if path_ok is False or (task.validate_restart_path and now - task.sent_at >= 3.):
+                self.tasks.pause('Automatic recovery could not confirm a safe path', now,
+                                 allow_auto=False, execution=())
         sample = self.reader.read()
         sent = False
         if (self.epoch and authority and feedback_ok and info and task is self.tasks.task
-                and task and task.phase != 'blocked' and sample and sample.gid == controller
+                and task and task.accepted and path_ok and task.phase != 'blocked' and sample and sample.gid == controller
                 and (task.phase == 'running' or resume_after)):
             try:
                 stamp = DDSStamp.read(sample.info, time.time_ns())
@@ -364,14 +477,16 @@ class NavigationVelocity:
                     self.send(sample.components, stamp.source, deadline)
                     sent = True
                     task.phase = 'running'
+                    task.validate_restart_path = False
                     task.reason = ''
         holding = task is not None and task.phase != 'running'
         if self.epoch and not sent and (holding or not (info and authority and feedback_ok)
                                        or not self.last_motion
-                                       or wall - self.last_motion >= DEADMAN_NS - CLOCK_OFFSET_NS):
+                                       or wall - self.last_motion >= DEADMAN_NS // 2):
             if self.last_motion or wall - self.last_publish >= 50_000_000:
                 stamp = time.time_ns()
                 self.send(ZERO_TWIST, stamp, stamp)
+        self.clear_finished_paths()
         idle = not any(active.values()) and self.tasks.task is None and settled
         self.tasks.admit = authority and feedback_ok and idle
         ready = authority and feedback_ok and not holding and (bool(info) or idle)
@@ -396,14 +511,16 @@ class NavigationVelocity:
         self.last_status_publish = now
         self.last_readiness = readiness
         self.readiness.publish(self.string_message(data=json.dumps(dict(
-            ready=ready,
+            ready=ready, mode='navigation', map_name=self.map_name, map_id=self.map_id,
+            legacy_home_map=self.legacy_home_map,
             fault=fault,
             reason=reason, web_control=self.web_only,
-            drive=safe_drive, task=self.tasks.report(), sent_monotonic_ns=time.monotonic_ns(),
+            drive=safe_drive, task=self.tasks.report(), result=self.tasks.last_result,
+            sent_monotonic_ns=time.monotonic_ns(),
         ))))
 
 
-def run(library, tolerance, web_only, stationary_only, rviz_owner):
+def run(library, tolerance, web_only, stationary_only, rviz_owner, map_file):
     import rclpy
     from rclpy.executors import ExternalShutdownException
     from rclpy.utilities import get_rmw_implementation_identifier
@@ -416,7 +533,7 @@ def run(library, tolerance, web_only, stationary_only, rviz_owner):
     executor = metadata_executor()
     try:
         NavigationVelocity(node, reader, executor, library, tolerance, web_only=web_only,
-                           stationary_only=stationary_only, rviz_owner=rviz_owner)
+                           stationary_only=stationary_only, rviz_owner=rviz_owner, map_file=map_file)
         executor.add_node(node)
         executor.spin()
     except (KeyboardInterrupt, ExternalShutdownException):
@@ -435,5 +552,6 @@ if __name__ == '__main__':
     parser.add_argument('--web-control', action='store_true')
     parser.add_argument('--stationary-only', action='store_true')
     parser.add_argument('--rviz-owner', action='store_true')
+    parser.add_argument('--map-file')
     args = parser.parse_args()
-    run(args.library, args.amcl_tolerance, args.web_control, args.stationary_only, args.rviz_owner)
+    run(args.library, args.amcl_tolerance, args.web_control, args.stationary_only, args.rviz_owner, args.map_file)

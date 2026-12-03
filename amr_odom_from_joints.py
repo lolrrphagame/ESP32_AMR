@@ -5,7 +5,11 @@ READ-ONLY. Does not open UART or control motors.
 """
 
 import math
+import time
+
 import rclpy
+
+from amr_ground_protocol import NS, metadata_executor
 
 from rclpy.node import Node
 from rclpy.executors import ExternalShutdownException
@@ -19,13 +23,15 @@ SEPARATION = 0.300
 
 
 class WheelOdom(Node):
-    def __init__(self):
+    def __init__(self, executor):
         super().__init__('amr_phase4k_wheel_odom')
 
         self.x = 0.0
         self.y = 0.0
         self.yaw = 0.0
         self.prev = None
+        self.previous_sample_ns = 0
+        self.last_report = 0.
 
         self.pub = self.create_publisher(
             Odometry, '/odom', 10
@@ -33,8 +39,8 @@ class WheelOdom(Node):
 
         self.tf_pub = TransformBroadcaster(self)
 
-        self.sub = self.create_subscription(
-            JointState,
+        self.sub = executor.subscribe(
+            self, JointState,
             '/joint_states',
             self.callback,
             10
@@ -44,7 +50,7 @@ class WheelOdom(Node):
             'Phase 4K ready: /joint_states -> /odom + TF'
         )
 
-    def callback(self, msg):
+    def callback(self, msg, metadata):
         try:
             li = msg.name.index('left_wheel_joint')
             ri = msg.name.index('right_wheel_joint')
@@ -62,7 +68,24 @@ class WheelOdom(Node):
         # Carry the encoder measurement time through odom and TF, including
         # when DDS delivers an in-flight joint sample late.
         stamp = msg.header.stamp
+        stamp_ns = stamp.sec * NS + stamp.nanosec
         t = stamp.sec + stamp.nanosec * 1e-9
+        gap = (stamp_ns - self.previous_sample_ns) / 1e6 if self.previous_sample_ns else 0.
+        if stamp_ns > self.previous_sample_ns:
+            self.previous_sample_ns = stamp_ns
+        if metadata:
+            source = metadata.get('source_timestamp', 0)
+            receipt = metadata.get('received_timestamp', 0)
+            wall = time.time_ns()
+            now = time.monotonic()
+            if (source > 0 and receipt > 0 and now - self.last_report > .5
+                    and (gap > 120. or wall - stamp_ns > 120_000_000)):
+                self.last_report = now
+                self.get_logger().warning(
+                    f'Joint timing: sample_gap_ms={gap:.1f}, '
+                    f'Pi_publish_ms={(source - stamp_ns) / 1e6:.1f}, '
+                    f'DDS_ms={(receipt - source) / 1e6:.1f}, '
+                    f'odom_executor_ms={(wall - receipt) / 1e6:.1f}')
 
         if self.prev is None:
             self.prev = (left, right, t)
@@ -153,13 +176,16 @@ class WheelOdom(Node):
 
 def main():
     rclpy.init()
-    node = WheelOdom()
+    executor = metadata_executor()
+    node = WheelOdom(executor)
+    executor.add_node(node)
 
     try:
-        rclpy.spin(node)
+        executor.spin()
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
+        executor.shutdown()
         node.destroy_node()
         rclpy.try_shutdown()
 

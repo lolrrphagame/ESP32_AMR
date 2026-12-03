@@ -17,13 +17,21 @@ from amr_ros2_bridge_v3_3 import BridgeV33
 
 
 class NavigationBridge(BridgeV33):
-    def __init__(self, uart, *, stationary_only=False, estop=None, **kwargs):
+    def __init__(self, uart, *, stationary_only=False, estop=None, manual=False, auto_resume=False, **kwargs):
         # Reuse the continuous UART path, startup proof and RPM limiting.
+        self.expected_source = 'teleop' if manual else 'nav2'
         super().__init__(uart, commissioning=None if stationary_only else 'ground',
-                         source=None if stationary_only else 'nav2', **kwargs)
+                         source=None if stationary_only else self.expected_source, **kwargs)
         self.stationary_only = stationary_only
+        if auto_resume and estop is None:
+            raise ValueError('Automatic recovery requires a verified E-stop input')
         self.estop = estop
+        self.auto_resume = auto_resume
         self.feedback_stop_ns = 0
+        self.last_revoke_reason = None
+        self.uart_query_ms = None
+        self.joint_gap_ms = None
+        self.last_joint_ns = 0
         self.feedback_neutral_required = False
         self.epoch = secrets.token_hex(16)
         self.writer = None
@@ -35,7 +43,16 @@ class NavigationBridge(BridgeV33):
         # Continuous navigation uses the per-command deadman and feedback deadline.
         pass
 
+    def query(self):
+        start = self.now()
+        try:
+            return super().query()
+        finally:
+            self.uart_query_ms = (self.now() - start) * 1000
+
     def revoke(self, reason):
+        self.last_revoke_reason = reason
+        self.report(reason)
         self.epoch = secrets.token_hex(16)
         self.link_until = self.motion_until = None
         self.last_source = self.last_publication = 0
@@ -57,6 +74,8 @@ class NavigationBridge(BridgeV33):
         elif self.motion_until is not None and now >= self.motion_until:
             self.feedback_stop_ns = self.wall_ns()
             self.feedback_neutral_required = True
+            self.report(f'NAVIGATION_FEEDBACK_EXPIRED uart_query_ms={self.uart_query_ms} '
+                        f'joint_gap_ms={self.joint_gap_ms}')
             self.begin_stop('NAVIGATION_FEEDBACK_EXPIRED')
 
     def check_estop(self):
@@ -82,7 +101,7 @@ class NavigationBridge(BridgeV33):
             stamp = CommandStamp.from_header(header)
             age = wall - stamp.source_ns + CLOCK_OFFSET_NS
             if (stamp.session != self.epoch or stamp.activation != self.epoch
-                    or stamp.source != 'nav2' or stamp.health_until_ns is None
+                    or stamp.source != self.expected_source or stamp.health_until_ns is None
                     or dds.source <= self.last_publication
                     or not stamp.source_ns <= stamp.receipt_ns <= dds.source
                     or not 0 <= age < DEADMAN_NS):
@@ -186,10 +205,13 @@ class NavigationBridge(BridgeV33):
         status.update(
             command_epoch=self.epoch,
             status_stamp_ns=self.wall_ns(),
-            bridge_mode='stationary' if self.stationary_only else 'navigation',
+            bridge_mode=('stationary' if self.stationary_only else
+                         'manual' if self.expected_source == 'teleop' else 'navigation'),
             command_link_live=linked,
             feedback_stop_ns=self.feedback_stop_ns,
-            scan_resume_allowed=self.estop is not None and self.state != State.FAULT_LATCHED,
+            last_revoke_reason=self.last_revoke_reason,
+            uart_query_ms=self.uart_query_ms, joint_gap_ms=self.joint_gap_ms,
+            scan_resume_allowed=self.auto_resume and self.estop is not None and self.state != State.FAULT_LATCHED,
             authority_state=('INHIBITED' if self.state == State.FAULT_LATCHED else
                              'OWNED' if linked and not self.stationary_only else 'DISABLED'),
             navigation_authorized=(linked
@@ -203,7 +225,7 @@ class NavigationBridge(BridgeV33):
         return status
 
 
-def run(port, library, stationary_only, estop_gpio):
+def run(port, library, stationary_only, estop_gpio, manual=False, auto_resume=False):
     import rclpy
     from geometry_msgs.msg import TwistStamped
     from rclpy.clock import Clock, ClockType
@@ -236,7 +258,8 @@ def run(port, library, stationary_only, estop_gpio):
         joint_pub = node.create_publisher(JointState, '/joint_states', telemetry_qos())
         status_pub = node.create_publisher(String, STATUS_TOPIC, telemetry_qos())
         with exclusive_uart(port) as uart:
-            bridge = NavigationBridge(uart, stationary_only=stationary_only, estop=estop)
+            bridge = NavigationBridge(uart, stationary_only=stationary_only, estop=estop, manual=manual,
+                                      auto_resume=auto_resume)
 
             def tick():
                 try:
@@ -251,6 +274,9 @@ def run(port, library, stationary_only, estop_gpio):
                 feedback = bridge.feedback
                 if feedback is not previous and bridge.encoder_valid:
                     stamp = bridge.feedback_stamp_ns
+                    if bridge.last_joint_ns and stamp > bridge.last_joint_ns:
+                        bridge.joint_gap_ms = (stamp - bridge.last_joint_ns) / 1e6
+                    bridge.last_joint_ns = stamp
                     msg = JointState()
                     msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp, NS)
                     msg.name = ['left_wheel_joint', 'right_wheel_joint']
@@ -281,5 +307,10 @@ if __name__ == '__main__':
     parser.add_argument('--library', required=True)
     parser.add_argument('--stationary-only', action='store_true')
     parser.add_argument('--estop-gpio', help='Monitored active-high E-stop safety contact, /dev/gpiochipN:offset')
+    parser.add_argument('--manual', action='store_true')
+    parser.add_argument('--auto-resume', action='store_true')
     args = parser.parse_args()
-    raise SystemExit(run(args.port, args.library, args.stationary_only, args.estop_gpio))
+    if args.auto_resume and (not args.estop_gpio or args.manual):
+        parser.error('Automatic recovery requires Navigation and --estop-gpio')
+    raise SystemExit(run(args.port, args.library, args.stationary_only, args.estop_gpio,
+                         args.manual, args.auto_resume))
