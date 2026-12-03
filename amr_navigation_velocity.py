@@ -455,6 +455,8 @@ class NavigationVelocity:
         ready = healthy and not safety_event and not holding and (bool(info) or idle)
         if holding:
             reason = task.reason
+        elif ready and task and not follow:
+            reason = 'Waiting for safe path'
         else:
             reason = ('Navigation ready' if ready else
                       ', '.join(problems) or 'Waiting for measured STOP and native actions to retire')
@@ -476,6 +478,7 @@ class NavigationVelocity:
             fault=fault,
             reason=reason, web_control=self.web_only,
             drive=safe_drive, task=self.tasks.report(), result=self.tasks.last_result,
+            path_executing=bool(allowed),
             sent_monotonic_ns=time.monotonic_ns(),
         ))))
 
