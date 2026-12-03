@@ -251,7 +251,8 @@ class NavigationVelocity:
         self.status[name] = [entry for entry in message.status_list
                              if entry.status in (ACCEPTED, EXECUTING, CANCELING)]
         task = self.tasks.task
-        if task and task.native_kind == name and task.handle is not None:
+        if (task and task.native_kind == name
+                and task.native_status in ('pending', 'accepted', 'executing', 'canceling')):
             for entry in self.status[name]:
                 if goal_id(entry.goal_info) == task.native_id:
                     task.native_status = {ACCEPTED: 'accepted', EXECUTING: 'executing',
