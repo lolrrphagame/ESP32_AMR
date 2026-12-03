@@ -7,9 +7,9 @@ import json
 import math
 import time
 
-from amr_ground_protocol import (AuthorityError, CLOCK_OFFSET_NS, CommandStamp, DDSStamp,
-                                 DEADMAN_NS, NS, STATUS_TOPIC, command_qos, metadata_executor, token_valid)
-from amr_navigation_link import (BRIDGE_NODE, CONTROLLER_TOPIC, MOTOR_TOPIC, NAVIGATION_STATE,
+from amr_ground_protocol import (AuthorityError, CLOCK_OFFSET_NS, DDSStamp,
+                                 DEADMAN_NS, NS, STATUS_TOPIC, command_qos, metadata_executor)
+from amr_navigation_link import (BRIDGE_NODE, COMMAND_FRAME, CONTROLLER_TOPIC, MOTOR_TOPIC, NAVIGATION_STATE,
                                  SOURCE_NODE, ZERO_TWIST, FeedbackWindow, VelocityReader, endpoint,
                                  valid_pose)
 from amr_ros2_bridge_v3 import wheel_targets
@@ -157,7 +157,6 @@ class NavigationVelocity:
         from geometry_msgs.msg import PolygonStamped, Twist, TwistStamped
         from lifecycle_msgs.msg import State, TransitionEvent
         from lifecycle_msgs.srv import GetState
-        from nav2_msgs.srv import IsPathValid
         from nav_msgs.msg import Path as RosPath
         from rclpy.qos import qos_profile_sensor_data
         from rclpy.qos import qos_profile_action_status_default
@@ -197,9 +196,6 @@ class NavigationVelocity:
         self.tasks = NavigationTasks(node, executor, web_only=self.web_only, rviz_owner=rviz_owner)
         self.path_type = RosPath
         self.path_task = None
-        self.global_path = None
-        self.path_check = None
-        self.path_service = node.create_client(IsPathValid, '/is_path_valid')
         self.paths = {}
         for raw, visual in (('/plan', '/amr/visualization/global_plan'),
                             ('/received_global_plan', '/amr/visualization/local_plan')):
@@ -208,16 +204,13 @@ class NavigationVelocity:
                                qos_profile_sensor_data)
         self.status = {}
         self.drive = {}
-        self.epoch = None
-        self.last_bridge_epoch = None
-        self.command_link_down_at = None
-        self.feedback_stop_ns = 0
+        self.drive_writer = b''
+        self.last_bridge_event = 0
         self.costmap_updates = dict.fromkeys(COSTMAPS, 0)
         self.bridge_writer = None
         self.controller = None
         self.last_motion = 0
         self.last_controller_stamp = 0
-        self.last_feedback_limits = frozenset()
         self.last_publish = 0
         self.last_reason = None
         self.last_readiness = None
@@ -240,7 +233,7 @@ class NavigationVelocity:
             node.create_subscription(GoalStatusArray, self.action_name(name) + '/_action/status',
                                      lambda msg, action=name: self.actions(action, msg),
                                      qos_profile_action_status_default)
-        node.create_subscription(String, STATUS_TOPIC, self.bridge_status, command_qos())
+        executor.subscribe(node, String, STATUS_TOPIC, self.bridge_status, command_qos())
         node.create_timer(.02, self.tick)
 
     @staticmethod
@@ -260,11 +253,10 @@ class NavigationVelocity:
 
     def clear_finished_paths(self):
         task = self.tasks.task
-        key = (task.started_ns, task.dispatch_ns) if task and task.phase == 'running' else None
+        key = task.started_ns if task else None
         if key == self.path_task:
             return
         self.path_task = key
-        self.global_path = None
         empty = self.path_type()
         empty.header.frame_id = 'map'
         empty.header.stamp = self.node.get_clock().now().to_msg()
@@ -280,30 +272,6 @@ class NavigationVelocity:
             return
         self.clear_finished_paths()
         self.paths[topic].publish(msg)
-        if topic == '/plan':
-            self.global_path = (task.dispatch_ns, msg)
-
-    def automatic_path_valid(self, task, now):
-        plan = self.global_path
-        if plan is None or plan[0] != task.dispatch_ns or not self.path_service.service_is_ready():
-            return None
-        pending = self.path_check
-        if pending and pending[0] is plan:
-            _, started, future = pending
-            if future.done() and now - started < .25:
-                result = future.result() if future.exception() is None else None
-                return result.is_valid if result is not None else None
-            if now - started < .25:
-                return None
-            future.cancel()
-        elif pending and not pending[2].done():
-            pending[2].cancel()
-        request = self.path_service.srv_type.Request(path=plan[1])
-        try:
-            self.path_check = (plan, now, self.path_service.call_async(request))
-        except (RuntimeError, ValueError):
-            self.path_check = None
-        return None
 
     def costmap_updated(self, name, metadata):
         source = metadata.get('source_timestamp', 0) if metadata else 0
@@ -338,14 +306,17 @@ class NavigationVelocity:
                 self.lifecycle_pending[name] = client.call_async(self.lifecycle_request())
         return all(self.lifecycle.get(name) == self.active_state for name in self.lifecycle_clients)
 
-    def bridge_status(self, message):
+    def bridge_status(self, message, metadata):
         try:
             status = json.loads(message.data)
         except ValueError:
             return
-        if (isinstance(status, dict) and token_valid(status.get('command_epoch'))
-                and type(status.get('status_stamp_ns')) is int):
+        if (isinstance(status, dict) and status.get('navigation_input') == 'twist_stamped'
+                and type(status.get('status_stamp_ns')) is int and metadata):
             self.drive = status
+            # Humble's Python binding may expose timestamps without a publisher GID.
+            gid = metadata.get('publisher_gid')
+            self.drive_writer = bytes(gid) if gid else self.bridge_writer
 
     def cancel(self, active, now):
         if now < self.next_cancel:
@@ -360,168 +331,133 @@ class NavigationVelocity:
                         request.goal_info.goal_id = entry.goal_info.goal_id
                         client.call_async(request)
 
-    def send(self, components, source, deadline):
-        now = time.time_ns()
-        stamp = CommandStamp(self.epoch, self.epoch, 'nav2', source, now, deadline)
+    def send(self, components, source):
         message = self.twist_message()
-        message.header.stamp.sec, message.header.stamp.nanosec = divmod(now, NS)
-        message.header.frame_id = stamp.frame
+        message.header.stamp.sec, message.header.stamp.nanosec = divmod(source, NS)
+        message.header.frame_id = COMMAND_FRAME
         (message.twist.linear.x, message.twist.linear.y, message.twist.linear.z,
          message.twist.angular.x, message.twist.angular.y, message.twist.angular.z) = components
         self.publisher.publish(message)
-        self.last_publish = now
+        self.last_publish = time.time_ns()
         self.last_motion = source if any(components) else 0
 
     def tick(self):
         wall, now = time.time_ns(), time.monotonic()
-        drive = self.drive
-        epoch = drive.get('command_epoch')
         bridge_writer = endpoint(self.node, STATUS_TOPIC, BRIDGE_NODE)
-        bridge_age = wall - drive.get('status_stamp_ns', 0)
-        bridge_live = bridge_writer is not None and -CLOCK_OFFSET_NS <= bridge_age < DEADMAN_NS
         controller = self.reader.local_writer('controller_server')
-        epoch_changed = bridge_live and self.last_bridge_epoch is not None and self.last_bridge_epoch != epoch
-        endpoint_changed = ((self.bridge_writer is not None and self.bridge_writer != bridge_writer)
-                            or (self.controller is not None and self.controller != controller))
-        changed = epoch_changed or endpoint_changed
-        self.epoch = epoch if bridge_live else None
+        writer_changed = ((bridge_writer is not None and self.bridge_writer not in (None, bridge_writer))
+                          or (self.controller is not None and self.controller != controller))
+        self.bridge_writer = bridge_writer or self.bridge_writer
+        self.controller = controller
+        drive = self.drive if bridge_writer and self.drive_writer == bridge_writer else {}
+        bridge_age = wall - drive.get('status_stamp_ns', 0)
+        bridge_live = -CLOCK_OFFSET_NS <= bridge_age < DEADMAN_NS
         if bridge_live:
-            self.last_bridge_epoch = epoch
-        self.bridge_writer, self.controller = bridge_writer, controller
+            self.tasks.automatic_enabled = (drive.get('automatic_recovery') is True
+                                            and drive.get('estop_monitored') is True)
+        fault = (drive.get('fault_latched') is True or drive.get('firmware_fault') is True
+                 or drive.get('encoder_continuity_valid') is False
+                 or drive.get('uart_link_ready') is False)
+        link_lost = (not -CLOCK_OFFSET_NS <= bridge_age < 2 * DEADMAN_NS
+                     or bridge_live and wall - drive.get('last_command_ns', 0) >= 2 * DEADMAN_NS)
+        bridge_ok = bridge_live and drive.get('navigation_authorized') is True
+        event = drive.get('last_revoke_ns', 0)
+        command_expired = bridge_live and event > self.last_bridge_event
+        if bridge_live:
+            self.last_bridge_event = event
+
         active = {name: self.status.get(name, []) for name in ACTIONS}
+        task = self.tasks.task
+        info, forbidden = native_goal(task, active)
+        stationary = self.stationary_only or drive.get('stationary_only')
+        nav_ok = self.lifecycle_ready() and controller is not None
         failed = self.feedback.failures(wall)
         invalid = self.feedback.invalid_since_check
         problems = [self.feedback.describe(key, wall) for key in failed]
         problems.extend(f'{key}: {reason}' for key, reason in invalid.items() if key not in failed)
+        invalid_sample = bool(invalid)
+        invalid.clear()
         tf_ok = self.buffer.can_transform('map', 'laser_frame', self.latest_time)
         if not tf_ok:
             problems.append('TF map → laser_frame unavailable')
-        nav_ok = self.lifecycle_ready() and controller and all(
-            client.service_is_ready() for client in self.clients.values())
+        costmaps = self.costmap_stamp(wall)
+        if not costmaps:
+            problems.append('Costmap updates unavailable')
         if not nav_ok:
-            problems.append('Nav2 action or controller unavailable')
-        bridge_ok = bridge_live and drive.get('navigation_authorized') and not changed
+            problems.append('Nav2 or controller unavailable')
         if not bridge_ok:
-            problems.append('Motor Bridge unavailable or awaiting a fresh command link')
-        stationary = self.stationary_only or drive.get('stationary_only')
+            problems.append('Motor Bridge waiting for fresh commands and STOP')
         if stationary:
             problems.append('Stationary-only bringup')
-        feedback_stop = drive.get('feedback_stop_ns', 0)
-        bridge_stopped = bridge_live and not changed and feedback_stop != self.feedback_stop_ns and bool(feedback_stop)
-        if bridge_live:
-            self.feedback_stop_ns = feedback_stop
-        if bridge_stopped:
-            keys = ', '.join(sorted(self.last_feedback_limits)) or 'unknown'
-            details = '; '.join(self.feedback.describe(key, wall) for key in sorted(self.last_feedback_limits))
-            problems.append(f'Pi feedback deadline expired: {keys}' + (f' ({details})' if details else ''))
-        task = self.tasks.task
-        info, forbidden = native_goal(task, active)
-        authority = bool(nav_ok and bridge_ok and not stationary and not forbidden)
-        if bridge_live:
-            if drive.get('command_link_live') is True:
-                self.command_link_down_at = None
-            elif self.command_link_down_at is None:
-                self.command_link_down_at = now
-        link_lost = (self.command_link_down_at is not None
-                     and now - self.command_link_down_at >= 2 * DEADMAN_NS / NS)
-        revoke = drive.get('last_revoke_reason')
-        command_expired = epoch_changed and revoke == 'NAVIGATION_COMMAND_EXPIRED'
-        safety_event = (not nav_ok or stationary or forbidden or bridge_writer is None
-                        or bridge_age >= 2 * DEADMAN_NS or link_lost
-                        or endpoint_changed or (epoch_changed and not command_expired)
-                        or drive.get('fault_latched') is True or drive.get('firmware_fault') is True
-                        or drive.get('uart_link_ready') is False
-                        or drive.get('encoder_continuity_valid') is False)
-        if changed and revoke:
-            problems.append(revoke)
-        if drive.get('fault_latched') is True:
-            problems.append(drive.get('fault_reason') or 'Motor Bridge fault latched')
-        costmap = self.costmap_stamp(wall)
-        if not costmap:
-            problems.append('Costmap updates unavailable')
-        feedback_ok = not (failed or invalid or not tf_ok or bridge_stopped)
-        auto = (bridge_live and drive.get('scan_resume_allowed') is True
-                and not invalid and not safety_event)
-        command_gap = (task is not None and task.phase == 'running' and info is not None
-                       and self.last_controller_stamp > max(task.dispatch_ns, stamp_ns(info.stamp))
-                       and wall - self.last_controller_stamp >= DEADMAN_NS)
-        if command_gap:
-            problems.append('Nav2 controller command expired')
-        if safety_event:
-            self.tasks.pause(', '.join(problems) or 'Navigation authority lost',
-                             allow_auto=False, safety=True)
-        elif not (authority and feedback_ok and costmap) or command_gap:
-            self.tasks.pause(', '.join(problems), allow_auto=auto)
-        if forbidden or (task and task.phase != 'running' and task.handle is None
-                         and task.native_status in ('unavailable', 'rejected')):
-            self.cancel(active, now)
-        invalid.clear()
+        if fault:
+            problems.append(drive.get('fault_reason') or 'Motor Bridge fault')
+        if writer_changed or link_lost or forbidden:
+            problems.append('Navigation control link or writer lost')
+        if command_expired:
+            problems.append(drive.get('last_revoke_reason') or 'Motor command watchdog stopped motion')
 
-        settled = drive.get('stationary_ready') is True and drive.get('stop_verified') is True
-        if task and task.phase != 'running':
-            settled = settled and drive.get('status_stamp_ns', 0) > task.stopped_after + CLOCK_OFFSET_NS
-        scan_tf = feedback_ok and self.buffer.can_transform(
-            'odom', 'laser_frame', self.time(nanoseconds=self.feedback.stamps['scan']))
-        self.tasks.update(now, wall, safe=authority and scan_tf and bool(costmap), automatic=auto,
-                          settled=settled, costmap=costmap, active=active,
-                          scan=self.feedback.stamps['scan'])
-
-        path_ok = True
-        if task is not None and task.validate_restart_path:
-            path_ok = self.automatic_path_valid(task, now) if authority and feedback_ok else None
-            if path_ok is False or now - task.sent_at >= 3.:
-                self.tasks.pause('Path unavailable during recovery', allow_auto=False)
+        last_command = self.last_controller_stamp
         sample = self.reader.read()
-        sent = False
-        if (self.epoch and authority and feedback_ok and info and task is self.tasks.task
-                and task and task.handle is not None and path_ok and task.phase == 'running'
-                and sample and sample.gid == controller):
+        command = None
+        if sample and sample.gid == controller:
             try:
                 stamp = DDSStamp.read(sample.info, time.time_ns())
                 wheel_targets(sample.components)
             except (AuthorityError, ValueError):
                 pass
             else:
-                if stamp.source > max(stamp_ns(info.stamp), task.dispatch_ns, self.last_controller_stamp):
+                if stamp.source > last_command:
                     self.last_controller_stamp = stamp.source
-                    deadline = self.feedback.valid_until()
-                    if any(sample.components):
-                        self.last_feedback_limits = frozenset(
-                            key for key in self.feedback.stamps if self.feedback.deadline(key) == deadline)
-                    self.send(sample.components, stamp.source, deadline)
-                    sent = True
-                    task.validate_restart_path = False
-                    if any(sample.components):
-                        task.motion_since = task.motion_since or now
-                        if now - task.motion_since >= 2.:
-                            task.retry_used = False
-                    else:
-                        task.motion_since = 0.
+                    command = sample.components, stamp.source
+
+        command_gap = (task is not None and task.handle is not None and info is not None
+                       and self.last_controller_stamp > max(task.dispatch_ns, stamp_ns(info.stamp))
+                       and wall - self.last_controller_stamp >= DEADMAN_NS)
+        if command_gap:
+            problems.append('Nav2 controller command expired')
+        healthy = bool(nav_ok and bridge_ok and not stationary and not fault and not forbidden
+                       and not (failed or invalid_sample) and tf_ok and costmaps)
+        safety_event = (writer_changed or link_lost or stationary or forbidden or fault
+                        or (command_expired and drive.get('last_revoke_reason') != 'NAVIGATION_COMMAND_EXPIRED'))
+        if safety_event:
+            self.tasks.hold(', '.join(problems) or 'Navigation authority lost', confirmation=True, retire=True)
+        elif not healthy or command_gap or command_expired:
+            self.tasks.hold(', '.join(problems), confirmation=not self.tasks.automatic_enabled)
+        if forbidden or (task and task.phase != 'running' and task.handle is None
+                         and task.native_status in ('unavailable', 'rejected')):
+            self.cancel(active, now)
+
+        settled = (bridge_live and drive.get('stationary_ready') is True
+                   and drive.get('stop_verified') is True)
+        if task and task.phase != 'running':
+            settled = settled and drive['status_stamp_ns'] > task.stopped_after + CLOCK_OFFSET_NS
+        self.tasks.update(now, wall, safe=healthy and not safety_event and not command_expired and not command_gap,
+                          automatic=bridge_live and self.tasks.automatic_enabled and not fault,
+                          settled=settled, local_costmap=self.costmap_updates['local_costmap'], active=active)
+
         holding = task is not None and task.phase != 'running'
-        if self.epoch and not sent and (holding or not (info and authority and feedback_ok)
-                                       or not self.last_motion
-                                       or wall - self.last_motion >= DEADMAN_NS // 2):
+        allowed = (healthy and not safety_event and not command_expired and info and task is self.tasks.task
+                   and task and task.handle is not None and not holding)
+        if allowed and command and command[1] > max(stamp_ns(info.stamp), task.dispatch_ns, task.command_after_ns):
+            self.send(*command)
+        elif not allowed or not self.last_motion:
+            # A zero is local safety output. Moving samples always keep the controller's DDS stamp.
             if self.last_motion or wall - self.last_publish >= 50_000_000:
-                stamp = time.time_ns()
-                self.send(ZERO_TWIST, stamp, stamp)
+                self.send(ZERO_TWIST, time.time_ns())
+
         self.clear_finished_paths()
         idle = (not any(active.values()) and self.tasks.task is None and settled
-                and drive.get('status_stamp_ns', 0) > self.tasks.finished_ns + CLOCK_OFFSET_NS)
-        self.tasks.admit = authority and feedback_ok and bool(costmap) and idle
-        ready = authority and feedback_ok and bool(costmap) and not holding and (bool(info) or idle)
+                and drive['status_stamp_ns'] > self.tasks.finished_ns + CLOCK_OFFSET_NS)
+        self.tasks.admit = healthy and not safety_event and idle
+        ready = healthy and not safety_event and not holding and (bool(info) or idle)
         if holding:
             reason = task.reason
-            if task.auto:
-                reason = f'{reason}. Waiting for recovery.'
-            elif self.tasks.resume_ready:
-                reason = f'{reason}. Verified STOP. Confirm Resume to continue.'
         else:
             reason = ('Navigation ready' if ready else
                       ', '.join(problems) or 'Waiting for measured STOP and native actions to retire')
         changed_reason = reason != self.last_reason
         phase = task.phase if holding else None
         safe_drive = drive if bridge_live else {}
-        fault = safe_drive.get('fault_latched', False)
         readiness = (ready, fault, phase, self.tasks.resume_ready)
         if changed_reason and (readiness != self.last_readiness or reason.split(' age_ms=')[0] !=
                                (self.last_reason or '').split(' age_ms=')[0]):

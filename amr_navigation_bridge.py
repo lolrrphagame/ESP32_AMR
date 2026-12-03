@@ -3,15 +3,14 @@
 import argparse
 import json
 import math
-import secrets
 import signal
-from types import SimpleNamespace
 
-from amr_ground_protocol import (AuthorityError, CLOCK_OFFSET_NS, CommandStamp, DDSAgeError, DDSStamp,
+from amr_ground_protocol import (AuthorityError, CLOCK_OFFSET_NS, DDSStamp,
                                  DEADMAN_NS, NS, STATUS_TOPIC, telemetry_qos)
 from amr_manual_safety import SCAN_MAX_AGE_NS, safe_directions, scan_stamp
 from amr_manual_velocity import MANUAL_NODE, MANUAL_TOPIC, manual_press
-from amr_navigation_link import BRIDGE_NODE, MOTOR_TOPIC, SOURCE_NODE, EstopContact, VelocityReader, endpoint
+from amr_navigation_link import (BRIDGE_NODE, COMMAND_FRAME, MOTOR_TOPIC, SOURCE_NODE,
+                                 EstopContact, VelocityReader, endpoint)
 from amr_ros2_bridge_v3 import CPR, DEADMAN_S, LOOP_PERIOD_S, MIN_ACTIVE_RPM, ProtocolError, State, directions
 from amr_ros2_bridge_v3_1 import exclusive_uart
 from amr_ros2_bridge_v3_2 import ACTIVE
@@ -93,55 +92,42 @@ class ContinuousBridge(BridgeV33):
 
 
 class NavigationBridge(ContinuousBridge):
-    def __init__(self, uart, *, stationary_only=False, estop=None, auto_resume=False, **kwargs):
+    """Consume one authorized TwistStamped stream with a local command watchdog."""
+
+    def __init__(self, uart, *, stationary_only=False, estop=None, auto_resume=False,
+                 refresh_command=None, **kwargs):
         super().__init__(uart, source='nav2', stationary_only=stationary_only, estop=estop, **kwargs)
         if auto_resume and estop is None:
             raise ValueError('Automatic recovery requires a verified E-stop input')
         self.auto_resume = auto_resume
-        self.feedback_stop_ns = 0
+        self.refresh_command = refresh_command
+        self.writer = None
+        self.neutral_seen = False
+        self.command_stamp_ns = 0
+        self.link_until = 0.
         self.last_revoke_reason = None
         self.last_revoke_ns = 0
-        self.feedback_neutral_required = False
-        self.epoch = secrets.token_hex(16)
-        self.writer = None
-        self.link_until = None
-        self.motion_until = None
-        self.last_publication = 0
+        self.command_dds_ms = self.command_to_uart_ms = self.uart_velocity_ms = None
 
-    def latch(self, reason):
-        super().latch(reason)
-        self.motion_until = None
-
-    def revoke(self, reason):
-        self.last_revoke_reason = reason
-        self.last_revoke_ns = self.wall_ns()
-        self.report(reason)
-        self.epoch = secrets.token_hex(16)
-        self.link_until = self.motion_until = None
-        self.last_source = self.last_publication = 0
+    def interrupt(self, reason):
+        self.neutral_seen = False
+        self.link_until = 0.
         self.low_inhibited = False
-        if self.command_at is not None or self.state in ACTIVE:
+        moving = self.command_at is not None or self.state in ACTIVE
+        if moving or reason != 'NAVIGATION_COMMAND_EXPIRED':
+            self.last_revoke_reason, self.last_revoke_ns = reason, self.wall_ns()
+        if moving:
+            self.report(reason)
             self.begin_stop(reason)
 
     def expire(self):
-        if self.state == State.FAULT_LATCHED:
-            return
-        now = self.now()
-        if ((self.link_until is not None and now >= self.link_until)
-                or (self.command_at is not None and now - self.command_at >= DEADMAN_S)):
-            self.revoke('NAVIGATION_COMMAND_EXPIRED')
-        elif self.motion_until is not None and now >= self.motion_until:
-            self.feedback_stop_ns = self.wall_ns()
-            self.feedback_neutral_required = True
-            self.report(f'NAVIGATION_FEEDBACK_EXPIRED uart_query_ms={self.uart_query_ms} '
-                        f'joint_gap_ms={self.joint_gap_ms}')
-            self.begin_stop('NAVIGATION_FEEDBACK_EXPIRED')
+        if self.link_until and self.now() >= self.link_until:
+            self.interrupt('NAVIGATION_COMMAND_EXPIRED')
 
     def update_writer(self, writer):
-        if writer != self.writer:
-            if self.writer is not None:
-                self.revoke('NAVIGATION_WRITER_CHANGED')
-            self.writer = writer
+        if self.writer is not None and writer != self.writer:
+            self.interrupt('NAVIGATION_WRITER_CHANGED')
+        self.writer = writer
 
     def receive(self, sample):
         self.expire()
@@ -150,92 +136,82 @@ class NavigationBridge(ContinuousBridge):
         wall = self.wall_ns()
         try:
             dds = DDSStamp.read(sample.info, wall, remote=True)
-            header = SimpleNamespace(frame_id=sample.frame, stamp=SimpleNamespace(
-                sec=sample.stamp // NS, nanosec=sample.stamp % NS))
-            stamp = CommandStamp.from_header(header)
-            age = wall - stamp.source_ns + CLOCK_OFFSET_NS
-            if (stamp.session != self.epoch or stamp.activation != self.epoch
-                    or stamp.source != 'nav2' or stamp.health_until_ns is None
-                    or dds.source <= self.last_publication
-                    or not stamp.source_ns <= stamp.receipt_ns <= dds.source
-                    or not 0 <= age < DEADMAN_NS):
-                return
-            requested, limited, body = self.limits.targets(sample.components)
-        except DDSAgeError:
+        except AuthorityError:
             return
-        except (AuthorityError, ValueError):
-            self.revoke('INVALID_NAVIGATION_COMMAND')
+        age = wall - sample.stamp + CLOCK_OFFSET_NS
+        if (sample.frame != COMMAND_FRAME or not self.command_stamp_ns < sample.stamp <= dds.source
+                or not 0 <= age < DEADMAN_NS):
+            return
+        try:
+            requested, limited, body = self.limits.targets(sample.components)
+        except ValueError:
+            self.interrupt('INVALID_NAVIGATION_COMMAND')
             return
         now = self.now()
-        self.last_publication = dds.source
-        connected = self.link_until is not None
-        moving = any(sample.components)
-        if moving and stamp.source_ns <= self.last_source:
-            return
-        if moving:
-            self.last_source = stamp.source_ns
-        # An epoch must first receive a fresh neutral sample before it can move.
-        if moving and (not connected or self.feedback_neutral_required):
-            return
+        self.command_stamp_ns = sample.stamp
+        self.command_dds_ms = (dds.received - dds.source) / 1e6
         self.link_until = now + (DEADMAN_NS - age) / NS
-        if self.stationary_only or self.state not in (*ACTIVE, State.READY):
-            return
-        self.requested, self.limited, self.limited_body = requested, limited, body
-        self.requested_body = (sample.components[0], sample.components[5])
-        if not moving:
-            if stamp.source_ns > self.feedback_stop_ns + CLOCK_OFFSET_NS:
-                self.feedback_neutral_required = False
-            self.motion_until = None
+        if not any(sample.components):
+            # A new writer or an expired stream must first observe a fresh zero.
+            self.neutral_seen = True
             self.zero_after_inhibit = True
             self.reentry = None
+            self.requested, self.limited, self.limited_body = requested, limited, body
+            self.requested_body = (0., 0.)
             if self.command_at is not None or self.state in ACTIVE:
                 self.begin_stop('NORMAL_ZERO')
             return
-        remaining = stamp.health_until_ns - wall - CLOCK_OFFSET_NS
-        if remaining <= 0 or stamp.source_ns <= self.source_cutoff + CLOCK_OFFSET_NS:
+        if (not self.neutral_seen or self.stationary_only or self.state not in (*ACTIVE, State.READY)
+                or sample.stamp <= self.source_cutoff + CLOCK_OFFSET_NS):
             return
+        self.requested, self.limited, self.limited_body = requested, limited, body
+        self.requested_body = (sample.components[0], sample.components[5])
         if any(raw and abs(rpm) < MIN_ACTIVE_RPM for raw, rpm in zip(requested, limited)):
             if not self.low_inhibited:
                 self.report(f'LOW_SPEED_INHIBITED body={body} limited_rpm={limited}')
             self.low_inhibited = True
             self.zero_after_inhibit = False
             self.reentry = None
-            if self.state in ACTIVE or self.command_at is not None:
+            if self.command_at is not None or self.state in ACTIVE:
                 self.begin_stop('LOW_SPEED_INHIBITED')
             return
-        if self.low_inhibited and not self.readmit(stamp.source_ns):
+        if self.low_inhibited and not self.readmit(sample.stamp):
             return
         if self.state in ACTIVE and directions(self.sent) != directions(limited):
             self.begin_stop('DIRECTION_OR_DRIVEN_WHEEL_CHANGE')
             return
         self.command_at = now - age / NS
-        self.motion_until = now + remaining / NS
 
-    def begin_stop(self, reason='PREFLIGHT'):
-        self.motion_until = None
-        super().begin_stop(reason)
+    def send_velocity(self, starting):
+        # Q and ARM_CONT are serial transactions. Take the depth-one sample again
+        # before V, including a zero or a direction change received during Q.
+        if self.refresh_command is not None:
+            self.refresh_command()
+        start = self.now()
+        self.command_to_uart_ms = (self.wall_ns() - self.command_stamp_ns) / 1e6 if self.command_at is not None else None
+        super().send_velocity(starting)
+        self.uart_velocity_ms = (self.now() - start) * 1000 if self.command_at is not None else None
 
     def status(self):
         status = super().status()
-        linked = self.link_until is not None and self.now() < self.link_until
+        linked = self.writer is not None and self.now() < self.link_until
+        authorized = (linked and self.neutral_seen and not self.stationary_only
+                      and self.state in (*ACTIVE, State.READY, State.STOPPING)
+                      and self.uart_startup_state == 'LINK_READY' and self.encoder_valid)
         status.update(
-            command_epoch=self.epoch,
+            navigation_input='twist_stamped',
             status_stamp_ns=self.wall_ns(),
             bridge_mode='stationary' if self.stationary_only else 'navigation',
-            command_link_live=linked,
-            feedback_stop_ns=self.feedback_stop_ns,
+            command_link_live=linked, last_command_ns=self.command_stamp_ns,
             last_revoke_reason=self.last_revoke_reason, last_revoke_ns=self.last_revoke_ns,
             uart_query_ms=self.uart_query_ms, joint_gap_ms=self.joint_gap_ms,
-            scan_resume_allowed=self.auto_resume and self.estop is not None and self.state != State.FAULT_LATCHED,
+            uart_velocity_ms=self.uart_velocity_ms, command_dds_ms=self.command_dds_ms,
+            command_to_uart_ms=self.command_to_uart_ms,
+            automatic_recovery=self.auto_resume,
+            estop_monitored=self.estop is not None,
             authority_state=('INHIBITED' if self.state == State.FAULT_LATCHED else
-                             'OWNED' if linked and not self.stationary_only else 'DISABLED'),
-            navigation_authorized=(linked
-                                   and self.state in (*ACTIVE, State.READY, State.STOPPING)
-                                   and self.uart_startup_state == 'LINK_READY'
-                                   and self.encoder_valid
-                                   and (self.state in (*ACTIVE, State.STOPPING) or status['stationary_ready'])
-                                   and not self.stationary_only),
-            stationary_only=self.stationary_only,
+                             'OWNED' if authorized else 'DISABLED'),
+            navigation_authorized=authorized, stationary_only=self.stationary_only,
         )
         return status
 
@@ -402,9 +378,10 @@ def run(port, library, stationary_only, estop_gpio, manual=False, auto_resume=Fa
         joint_pub = node.create_publisher(JointState, '/joint_states', telemetry_qos())
         status_pub = node.create_publisher(String, STATUS_TOPIC, telemetry_qos())
         with exclusive_uart(port) as uart:
-            def read_command():
+            def read_command(*, check_writer=True):
                 try:
-                    bridge.update_writer(endpoint(reader_node, topic, source))
+                    if check_writer:
+                        bridge.update_writer(endpoint(reader_node, topic, source))
                     sample = reader.read()
                     if sample:
                         bridge.receive(sample)
@@ -431,7 +408,8 @@ def run(port, library, stationary_only, estop_gpio, manual=False, auto_resume=Fa
                 node.create_subscription(LaserScan, '/scan', read_scan, qos_profile_sensor_data)
             else:
                 bridge = NavigationBridge(uart, stationary_only=stationary_only, estop=estop,
-                                          auto_resume=auto_resume)
+                                          auto_resume=auto_resume,
+                                          refresh_command=lambda: read_command(check_writer=False))
 
             def tick():
                 read_command()

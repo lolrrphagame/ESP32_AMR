@@ -16,7 +16,8 @@ ROOTS = (NAVIGATE, ROUTE, WAYPOINTS)
 ACTIONS = (*ROOTS, FOLLOW_PATH)
 NATIVE_PREFIX = '/amr/native'
 ACCEPTED, EXECUTING, CANCELING, SUCCEEDED, CANCELED, ABORTED = range(1, 7)
-STABLE_S = .35
+ACK_TIMEOUT_S = 3.
+RETRY_DELAY_S = 2.
 
 
 @dataclass
@@ -35,14 +36,14 @@ class Task:
     phase: str = 'running'
     recovered_at: int = 0
     stopped_after: int = 0
-    recovery_scan: int = 0
     sent_at: float = 0.
-    motion_since: float = 0.
-    auto: bool = False
+    confirmation_required: bool = False
+    resume_requested: bool = False
+    retire_native: bool = False
+    command_after_ns: int = 0
+    retry_at: float = 0.
     cancel_sent: bool = False
-    retry_used: bool = False
     cancel_at: float = 0.
-    validate_restart_path: bool = False
     reason: str = ''
     native_status: str = 'pending'
     cancel_requested_at: float = 0.
@@ -74,12 +75,12 @@ class NavigationTasks:
         self.node, self.web_only, self.rviz_owner = node, web_only, rviz_owner
         self.future, self.uuid = Future, UUID
         self.types = dict(zip(ROOTS, (NavigateToPose, NavigateThroughPoses, FollowWaypoints)))
-        self.clients = {kind: ActionClient(node, action, NATIVE_PREFIX + kind)
-                        for kind, action in self.types.items()}
+        self.clients = {kind: ActionClient(node, self.types[kind], NATIVE_PREFIX + kind)
+                        for kind in (NAVIGATE, WAYPOINTS)}
         self.task = None
         self.last_result = None
         self.finished_ns = 0
-        self.admit = self.resume_ready = self.automatic = False
+        self.admit = self.resume_ready = self.automatic_enabled = False
         self.rviz_seen = 0.
         self.rviz_writer = None
         self.executions = {}
@@ -153,11 +154,10 @@ class NavigationTasks:
         task.native_id = native_id = secrets.token_bytes(16)
         task.child_id = None
         task.handle = None
-        task.accepted = task.cancel_sent = False
+        task.accepted = task.cancel_sent = task.retire_native = False
         task.offset = task.current
         task.native_status = 'pending'
         task.sent_at = time.monotonic()
-        task.motion_since = 0.
         task.dispatch_ns = time.time_ns()
         if task.kind == NAVIGATE:
             request = deepcopy(task.operator.request)
@@ -176,7 +176,7 @@ class NavigationTasks:
         except (RuntimeError, ValueError) as exc:
             task.accepted = True
             task.native_status = 'unavailable'
-            self.pause(f'Native goal submission failed: {exc}', allow_auto=False)
+            self.hold(f'Native goal submission failed: {exc}', confirmation=True)
             return
         pending.add_done_callback(lambda future: self.acceptance(task, native_id, future))
 
@@ -189,13 +189,13 @@ class NavigationTasks:
         task.accepted = True
         if handle is None or not handle.accepted:
             task.native_status = 'rejected' if handle is not None else 'unavailable'
-            self.pause('Native goal rejected or acknowledgement failed', allow_auto=False)
+            self.hold('Native goal rejected or acknowledgement failed', confirmation=True)
             return
         task.handle = handle
         if task.native_status == 'pending':
             task.native_status = 'accepted'
         handle.get_result_async().add_done_callback(lambda result: self.result(task, native_id, result))
-        if task.phase != 'running':
+        if task.retire_native or task.phase == 'canceling':
             self.cancel_native(task)
 
     def feedback(self, task, message):
@@ -230,15 +230,17 @@ class NavigationTasks:
             self.finish(task, CANCELED)
         elif status == SUCCEEDED and not missed and task.phase == 'running' and self.owner_live(task):
             self.finish(task, status, response if task.kind != ROUTE else None)
-        elif task.phase == 'running':
+        elif task.phase == 'running' or not task.confirmation_required:
             if response is None:
                 task.native_status = 'unavailable'
-            reason = ('Native Nav2 missed a required waypoint' if missed else
+            # Humble does not expose a planner error code on NavigateToPose.
+            # An abort can be retried from fresh Nav2 inputs at a bounded rate.
+            recoverable = response is not None and (
+                status == ABORTED or task.phase == 'paused' and status in (SUCCEEDED, CANCELED))
+            reason = ('Waiting for safe path' if status == ABORTED else
                       f'Native Nav2 result: {task.native_status}')
-            if task.retry_used and task.validate_restart_path:
-                reason = f'Path unavailable during recovery ({task.native_status})'
-            self.pause(reason, allow_auto=self.automatic and response is not None
-                       and status in (ABORTED, CANCELED) and not missed and not task.retry_used)
+            self.hold(reason, confirmation=not (recoverable and self.automatic_enabled))
+            task.retry_at = time.monotonic() + RETRY_DELAY_S if status == ABORTED else 0.
 
     def finish(self, task, status, response=None, *, reason=None):
         if task.operator.is_cancel_requested:
@@ -277,20 +279,20 @@ class NavigationTasks:
 
             pending.add_done_callback(canceled)
 
-    def pause(self, reason, *, allow_auto, safety=False):
+    def hold(self, reason, *, confirmation=False, retire=False):
         task = self.task
         if task is None or task.phase == 'canceling':
             return
-        if task.phase != 'paused' or safety or (task.auto and not allow_auto):
-            if task.phase != 'paused' or task.reason != reason:
-                task.stopped_after = time.time_ns()
+        if task.phase != 'paused':
+            task.stopped_after = time.time_ns()
+        if not task.confirmation_required or (confirmation and retire):
             task.reason = reason
-        task.auto = (allow_auto and (task.phase == 'running' or task.auto))
+        task.confirmation_required |= confirmation
+        task.retire_native |= retire
         task.phase = 'paused'
-        task.recovered_at = 0
-        task.validate_restart_path = False
+        if confirmation and retire:
+            task.resume_requested = False
         self.resume_ready = False
-        self.cancel_native(task)
 
     def cancel_task(self):
         task = self.task
@@ -304,7 +306,7 @@ class NavigationTasks:
         if self.web_only:
             response.message = 'Use the active Dashboard control session'
             return response
-        self.pause('Operator requested STOP', allow_auto=False, safety=True)
+        self.hold('Operator requested STOP', confirmation=True, retire=True)
         response.success, response.message = True, 'STOP requested'
         return response
 
@@ -317,13 +319,12 @@ class NavigationTasks:
                 and not task.operator.is_cancel_requested):
             response.message = 'Resume requires a retained task, fresh feedback and verified STOP'
             return response
-        task.phase = 'resume_requested'
+        task.resume_requested = True
         response.success, response.message = True, 'Resume requested'
         return response
 
-    def update(self, now, wall, *, safe, automatic, settled, costmap, active, scan):
+    def update(self, now, wall, *, safe, automatic, settled, local_costmap, active):
         task = self.task
-        self.automatic = automatic
         was_resume_ready = self.resume_ready
         self.resume_ready = False
         if task is None:
@@ -332,9 +333,12 @@ class NavigationTasks:
             self.cancel_task()
         if task.phase == 'canceling':
             self.cancel_native(task)
-            if not any(active.values()) and (task.accepted or now - task.cancel_requested_at >= 3.):
+            if not any(active.values()) and (task.handle is None and task.accepted
+                                             or now - task.cancel_requested_at >= ACK_TIMEOUT_S):
                 self.finish(task, CANCELED)
             return
+
+        owner_live = self.owner_live(task) if not self.web_only else False
         if self.web_only:
             lease = web_goal_lease(task.operator.goal_id)
             owner_live = bool(lease)
@@ -342,42 +346,46 @@ class NavigationTasks:
             resume = int.from_bytes(lease[8:16], 'big')
             if stop > task.web_stop_seen:
                 task.web_stop_seen = stop
-                self.pause('Operator requested STOP', allow_auto=False, safety=True)
+                self.hold('Operator requested STOP', confirmation=True, retire=True)
             if resume > task.web_resume_seen:
                 task.web_resume_seen = resume
                 if (resume > stop and was_resume_ready and task.phase == 'paused'
                         and 0 <= time.monotonic_ns() - resume < 250_000_000):
-                    task.phase = 'resume_requested'
-        else:
-            owner_live = self.owner_live(task)
-        if not owner_live and (task.phase != 'paused' or task.auto
-                               or task.reason != 'Operator connection or control authority lost'):
-            self.pause('Operator connection or control authority lost', allow_auto=False, safety=True)
+                    task.resume_requested = True
+
+        if not owner_live:
+            self.hold('Operator connection or control authority lost', confirmation=True, retire=True)
         if task.phase == 'running':
-            if not task.accepted and now - task.sent_at >= 3.:
-                self.pause('Waiting for native Nav2 acknowledgement', allow_auto=False)
+            if not task.accepted and now - task.sent_at >= ACK_TIMEOUT_S:
+                self.hold('Waiting for native Nav2 acknowledgement', confirmation=True, retire=True)
             return
-        if task.auto and not automatic:
-            self.pause('Automatic recovery lost safety confirmation', allow_auto=False, safety=True)
-        self.cancel_native(task)
+        if task.retire_native:
+            self.cancel_native(task)
         if not safe:
             task.recovered_at = 0
-            task.phase = 'paused'
+            task.resume_requested = False
             return
         if not task.recovered_at:
             task.recovered_at = wall
-            task.recovery_scan = scan
-        if (not settled or scan <= task.recovery_scan or costmap <= task.recovered_at
-                or wall - task.recovered_at < STABLE_S * NS):
+        if not settled or local_costmap <= task.recovered_at:
             return
-        retired = task.accepted and task.handle is None and not any(active.values())
-        self.resume_ready = retired and (owner_live or self.web_only) and not task.auto
-        if retired and owner_live and (task.auto or task.phase == 'resume_requested'):
-            task.retry_used = task.auto
-            task.phase = 'running'
-            task.validate_restart_path = True
-            task.reason = ''
-            self.resume_ready = False
+
+        can_continue = task.handle is not None and not task.retire_native
+        can_restart = task.accepted and task.handle is None and not any(active.values())
+        if not (can_continue or can_restart):
+            return
+        self.resume_ready = task.confirmation_required and (owner_live or self.web_only)
+        if not owner_live or not (task.resume_requested or automatic and not task.confirmation_required):
+            return
+        if can_restart and now < task.retry_at and not task.resume_requested:
+            return
+        task.command_after_ns = wall
+        task.phase = 'running'
+        task.reason = ''
+        task.confirmation_required = task.resume_requested = False
+        task.recovered_at = 0
+        self.resume_ready = False
+        if can_restart:
             self.dispatch(task)
 
     def report(self):
@@ -392,6 +400,6 @@ class NavigationTasks:
         return dict(phase=task.phase, reason=task.reason, action=task.kind[1:],
                     started_ns=task.started_ns, dispatch_ns=task.dispatch_ns,
                     native_status=task.native_status, resume_ready=self.resume_ready,
-                    automatic=task.phase == 'paused' and task.auto,
+                    automatic=task.phase == 'paused' and not task.confirmation_required,
                     waypoint=task.current + 1, total=len(poses), poses=poses,
                     operator_id=bytes(task.operator.goal_id.uuid).hex() if self.web_only else None)

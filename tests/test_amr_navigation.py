@@ -1,9 +1,9 @@
 """Regressions for the DDS boundary in front of the continuous UART bridge."""
 import unittest
 
-from amr_ground_protocol import CommandStamp, DEADMAN_NS, NS
+from amr_ground_protocol import DEADMAN_NS, NS
 from amr_navigation_bridge import NavigationBridge
-from amr_navigation_link import FeedbackWindow, VelocitySample, ZERO_TWIST
+from amr_navigation_link import COMMAND_FRAME, FeedbackWindow, VelocitySample, ZERO_TWIST
 from types import SimpleNamespace
 from unittest.mock import patch
 from amr_ros2_bridge_v3 import State, Uart
@@ -30,14 +30,12 @@ class NavigationTest(unittest.TestCase):
     def advance(self, seconds):
         self.clock.seconds += seconds
 
-    def send(self, components, *, epoch=None, gid=b'owner', age=0, remaining=.45):
+    def send(self, components, *, gid=b'owner', age=0, frame=COMMAND_FRAME, source=None):
         self.advance(.025)
         now = self.clock.wall()
-        epoch = self.bridge.epoch if epoch is None else epoch
-        header = CommandStamp(epoch, epoch, 'nav2', now - age, now, now + round(remaining * NS))
         self.bridge.receive(VelocitySample(components,
                                            dict(source_timestamp=now, received_timestamp=now),
-                                           gid, now, header.frame))
+                                           gid, now - age if source is None else source, frame))
         self.bridge.tick()
 
     def test_writer_and_command_age_before_motion(self):
@@ -52,31 +50,30 @@ class NavigationTest(unittest.TestCase):
         self.assertFalse(self.uart.running)
         self.assertNotEqual(self.bridge.state, State.FAULT_LATCHED)
 
-    def test_feedback_timeout_requires_neutral_and_link_timeout_rekeys(self):
+    def test_watchdog_requires_neutral_and_drops_old_and_mixed_version_commands(self):
         self.send(ZERO_TWIST)
-        self.send(self.drive, remaining=.09)
+        self.send(self.drive)
         self.assertTrue(self.uart.running)
-        old = self.bridge.epoch
-        self.advance(.12)
+        old = self.bridge.command_stamp_ns
+        self.advance(.24)
         self.bridge.tick()
         self.assertFalse(self.uart.running)
-        self.assertEqual(old, self.bridge.epoch)
-        self.assertTrue(self.bridge.status()['feedback_stop_ns'])
-        self.assertTrue(self.bridge.status()['command_link_live'])
-        self.send(self.drive)
-        self.assertFalse(self.uart.running)
-        for _ in range(70):
+        self.assertEqual('NAVIGATION_COMMAND_EXPIRED', self.bridge.status()['last_revoke_reason'])
+        self.assertFalse(self.bridge.status()['command_link_live'])
+        for _ in range(12):
             self.advance(.06)
             self.bridge.tick()
-        for _ in range(10):
-            self.send(ZERO_TWIST)
+        self.send(self.drive)
+        self.assertFalse(self.uart.running)
+        self.send(ZERO_TWIST)
         self.assertTrue(self.bridge.status()['stationary_ready'])
-        self.send(self.drive, epoch=old)
+        self.send(self.drive, source=old)
+        self.send(self.drive, frame='legacy-deadline-frame')
         self.assertFalse(self.uart.running)
         self.send(self.drive)
         self.assertTrue(self.uart.running)
 
-    def test_estop_fault_latches_during_feedback_pause(self):
+    def test_estop_fault_latches_while_held_with_a_live_link(self):
         class Contact:
             good = True
 
@@ -84,25 +81,38 @@ class NavigationTest(unittest.TestCase):
                 return self.good
 
         self.bridge.estop = Contact()
+        self.bridge.auto_resume = True
         self.send(ZERO_TWIST)
-        self.send(self.drive, remaining=.09)
-        epoch = self.bridge.epoch
-        self.advance(.10)
-        self.bridge.tick()
+        self.send(self.drive)
+        self.send(ZERO_TWIST)
         self.assertFalse(self.uart.running)
-        self.assertEqual(self.bridge.epoch, epoch)
-        self.assertTrue(self.bridge.status()['feedback_stop_ns'])
         self.assertTrue(self.bridge.status()['command_link_live'])
 
         self.bridge.estop.good = False
         self.bridge.tick()
         self.bridge.estop.good = True
-        self.advance(.25)
         self.send(ZERO_TWIST)
         self.send(self.drive)
         self.assertEqual(self.bridge.state, State.FAULT_LATCHED)
-        self.assertFalse(self.bridge.status()['scan_resume_allowed'])
+        self.assertTrue(self.bridge.status()['estop_monitored'])
+        self.assertFalse(self.bridge.status()['navigation_authorized'])
         self.assertFalse(self.uart.running)
+
+    def test_zero_received_during_uart_read_wins_before_next_velocity_write(self):
+        self.send(ZERO_TWIST)
+        self.send(self.drive)
+        before = sum(line.startswith('V ') for line in self.uart.log)
+        def release():
+            self.bridge.refresh_command = None
+            now = self.clock.wall()
+            self.bridge.receive(VelocitySample(ZERO_TWIST,
+                                               dict(source_timestamp=now, received_timestamp=now),
+                                               b'owner', now, COMMAND_FRAME))
+        self.bridge.refresh_command = release
+        self.advance(.06)
+        self.bridge.tick()
+        self.assertFalse(self.uart.running)
+        self.assertEqual(before, sum(line.startswith('V ') for line in self.uart.log))
 
     def test_hardware_fault_requires_repair(self):
         self.send(ZERO_TWIST)

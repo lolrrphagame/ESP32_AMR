@@ -10,7 +10,9 @@ from dataclasses import dataclass
 from amr_ground_protocol import AuthorityError, CLOCK_OFFSET_NS, NS, command_qos
 
 CONTROLLER_TOPIC = '/amr/nav2_cmd_vel'
-MOTOR_TOPIC = '/amr/cmd_vel'
+# A distinct topic makes a mixed-version rollout fail closed.
+MOTOR_TOPIC = '/amr/navigation_cmd_vel'
+COMMAND_FRAME = 'base_link'
 NAVIGATION_STATE = '/amr/navigation_state'
 BRIDGE_NODE = 'amr_serial_bridge'
 SOURCE_NODE = 'amr_navigation_velocity'
