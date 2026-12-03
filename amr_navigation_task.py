@@ -41,6 +41,7 @@ class Task:
     confirmation_after_ns: int = 0
     resume_requested: bool = False
     resume_waiting: str = ''
+    resume_notice: str = ''
     wait_for_costmap: bool = False
     retire_native: bool = False
     command_after_ns: int = 0
@@ -288,6 +289,7 @@ class NavigationTasks:
             return
         if task.phase != 'paused':
             task.stopped_after = time.time_ns()
+            task.resume_notice = ''
         if not task.confirmation_required or (confirmation and retire):
             task.reason = reason
         task.confirmation_required |= confirmation
@@ -295,6 +297,8 @@ class NavigationTasks:
         task.retire_native |= retire
         task.phase = 'paused'
         if confirmation and retire:
+            if task.resume_requested:
+                task.resume_notice = f'Resume cleared · {reason}'
             task.resume_requested = False
             task.confirmation_after_ns = time.monotonic_ns()
         self.resume_ready = False
@@ -325,6 +329,7 @@ class NavigationTasks:
             response.message = 'Resume requires a retained task, fresh feedback and verified STOP'
             return response
         task.resume_requested = True
+        task.resume_notice = ''
         response.success, response.message = True, 'Resume queued; waiting for safe motion'
         return response
 
@@ -356,6 +361,7 @@ class NavigationTasks:
                 if (owner_live and resume > max(stop, task.confirmation_after_ns)
                         and task.phase == 'paused' and task.confirmation_required):
                     task.resume_requested = True
+                    task.resume_notice = ''
 
         if not owner_live:
             self.hold('Operator connection or control authority lost', confirmation=True, retire=True)
@@ -391,6 +397,8 @@ class NavigationTasks:
         task.command_after_ns = wall
         task.phase = 'running'
         task.reason = ''
+        if task.resume_requested:
+            task.resume_notice = 'Resume applied'
         task.confirmation_required = task.resume_requested = False
         task.wait_for_costmap = False
         task.recovered_at = 0
@@ -411,6 +419,7 @@ class NavigationTasks:
                     started_ns=task.started_ns, dispatch_ns=task.dispatch_ns,
                     native_status=task.native_status, resume_ready=self.resume_ready,
                     resume_waiting=task.resume_waiting if task.resume_requested and task.phase == 'paused' else None,
+                    resume_notice=task.resume_notice or None,
                     automatic=task.phase == 'paused' and not task.confirmation_required,
                     waypoint=task.current + 1, total=len(poses), poses=poses,
                     operator_id=bytes(task.operator.goal_id.uuid).hex() if self.web_only else None)

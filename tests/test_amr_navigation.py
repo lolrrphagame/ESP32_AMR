@@ -163,6 +163,7 @@ class ResumeTest(unittest.TestCase):
         tasks.update(2., 2 * NS, safe=True, automatic=True, settled=True, local_costmap=0, active={})
         self.assertFalse(task.resume_requested)
         self.assertEqual('paused', task.phase)
+        self.assertEqual('Resume cleared · Operator requested STOP', task.resume_notice)
 
     def test_confirmed_resume_does_not_wait_for_a_costmap_publication_after_a_link_gap(self):
         operator = SimpleNamespace(is_cancel_requested=False)
@@ -175,6 +176,7 @@ class ResumeTest(unittest.TestCase):
         tasks.update(1., NS, safe=True, automatic=False, settled=True, local_costmap=0, active={})
         self.assertEqual('running', task.phase)
         self.assertEqual(NS, task.command_after_ns)
+        self.assertEqual('Resume applied', task.resume_notice)
 
 
 if __name__ == '__main__':
