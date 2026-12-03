@@ -46,6 +46,7 @@ class NavigationTest(unittest.TestCase):
         self.assertFalse(self.uart.running)
         self.send(self.drive)
         self.assertTrue(self.uart.running)
+        self.assertIsNotNone(self.bridge.status()['command_to_uart_ms'])
         self.bridge.update_writer(None)
         self.assertFalse(self.uart.running)
         self.assertNotEqual(self.bridge.state, State.FAULT_LATCHED)
@@ -111,6 +112,7 @@ class NavigationTest(unittest.TestCase):
         self.bridge.tick()
         self.assertFalse(self.uart.running)
         self.assertEqual(before, sum(line.startswith('V ') for line in self.uart.log))
+        self.assertIsNone(self.bridge.status()['command_to_uart_ms'])
 
     def test_hardware_fault_requires_repair(self):
         self.send(ZERO_TWIST)

@@ -190,9 +190,13 @@ class NavigationBridge(ContinuousBridge):
         if self.refresh_command is not None:
             self.refresh_command()
         start = self.now()
-        self.command_to_uart_ms = (self.wall_ns() - self.command_stamp_ns) / 1e6 if self.command_at is not None else None
+        previous_send = self.last_send
+        command_age = (self.wall_ns() - self.command_stamp_ns) / 1e6
+        self.command_to_uart_ms = self.uart_velocity_ms = None
         super().send_velocity(starting)
-        self.uart_velocity_ms = (self.now() - start) * 1000 if self.command_at is not None else None
+        if self.last_send != previous_send:
+            self.command_to_uart_ms = command_age
+            self.uart_velocity_ms = (self.now() - start) * 1000
 
     def status(self):
         status = super().status()
