@@ -17,10 +17,14 @@ NAVIGATION_STATE = '/amr/navigation_state'
 BRIDGE_NODE = 'amr_serial_bridge'
 SOURCE_NODE = 'amr_navigation_velocity'
 ZERO_TWIST = (0.,) * 6
+LINEAR_SPEEDS = (.045, .05)
+ANGULAR_SPEEDS = (.20, .25)
 
 
-def endpoint(node, topic, name, namespace='/'):
+def endpoint(node, topic, name, namespace='/', *, previous=None):
     writers = node.get_publishers_info_by_topic(topic)
+    if not writers:
+        return previous
     if len(writers) == 1 and (writers[0].node_namespace, writers[0].node_name) == (namespace, name):
         return bytes(writers[0].endpoint_gid)
     return None
@@ -71,8 +75,8 @@ class VelocityReader:
         self.gid, self.frame = (ct.c_uint8 * 24)(), ct.create_string_buffer(160)
         self.stamped = stamped
 
-    def local_writer(self, name):
-        writer = endpoint(self.node, self.topic, name)
+    def local_writer(self, name, previous=None):
+        writer = endpoint(self.node, self.topic, name, previous=previous)
         if writer is None:
             return None
         for sub in self.node.get_subscriptions_info_by_topic(self.topic):
@@ -134,6 +138,17 @@ def valid_pose(position, rotation):
             and abs(sum(v * v for v in (rotation.x, rotation.y, rotation.z, rotation.w)) - 1.) < .01)
 
 
+def usable_scan(msg):
+    return (msg.header.frame_id == 'laser_frame'
+            and all(math.isfinite(value) for value in (
+                msg.range_min, msg.range_max, msg.angle_min, msg.angle_max, msg.angle_increment))
+            and 0. <= msg.range_min < msg.range_max and msg.range_max >= .1
+            and 0. < msg.angle_increment and msg.angle_min < msg.angle_max
+            and len(msg.ranges) > 1
+            and any(math.isfinite(r) and r > 0. and msg.range_min <= r <= msg.range_max
+                    for r in msg.ranges))
+
+
 class FeedbackWindow:
     # Oldest scan/AMCL stamp: reported 256 ms scan time + 263 ms publication gap.
     lifetime = dict(scan=520_000_000, localization=520_000_000, odom=300_000_000)
@@ -158,15 +173,7 @@ class FeedbackWindow:
             self.stamps[key] = ns
 
     def scan(self, msg):
-        valid = (msg.header.frame_id == 'laser_frame'
-                 and all(math.isfinite(value) for value in (
-                     msg.range_min, msg.range_max, msg.angle_min, msg.angle_max, msg.angle_increment))
-                 and 0. <= msg.range_min < msg.range_max and msg.range_max >= .1
-                 and 0. < msg.angle_increment and msg.angle_min < msg.angle_max
-                 and len(msg.ranges) > 1
-                 and any(math.isfinite(r) and r > 0. and msg.range_min <= r <= msg.range_max
-                         for r in msg.ranges))
-        self.record('scan', msg.header, valid=valid)
+        self.record('scan', msg.header, valid=usable_scan(msg))
 
     def odom(self, msg):
         pose = msg.pose.pose

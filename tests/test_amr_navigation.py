@@ -4,6 +4,7 @@ import unittest
 from amr_ground_protocol import DEADMAN_NS, NS
 from amr_navigation_bridge import NavigationBridge
 from amr_navigation_link import COMMAND_FRAME, FeedbackWindow, VelocitySample, ZERO_TWIST
+from amr_navigation_task import NavigationTasks, Task
 from types import SimpleNamespace
 from unittest.mock import patch
 from amr_ros2_bridge_v3 import State, Uart
@@ -39,8 +40,7 @@ class NavigationTest(unittest.TestCase):
         self.bridge.tick()
 
     def test_writer_and_command_age_before_motion(self):
-        self.send(self.drive)
-        self.send(ZERO_TWIST)
+        self.send(self.drive, source=self.clock.wall())
         self.send(self.drive, gid=b'foreign')
         self.send(self.drive, age=DEADMAN_NS)
         self.assertFalse(self.uart.running)
@@ -50,8 +50,7 @@ class NavigationTest(unittest.TestCase):
         self.assertFalse(self.uart.running)
         self.assertNotEqual(self.bridge.state, State.FAULT_LATCHED)
 
-    def test_watchdog_requires_neutral_and_drops_old_and_mixed_version_commands(self):
-        self.send(ZERO_TWIST)
+    def test_watchdog_requires_verified_stop_and_drops_old_and_mixed_version_commands(self):
         self.send(self.drive)
         self.assertTrue(self.uart.running)
         old = self.bridge.command_stamp_ns
@@ -60,12 +59,11 @@ class NavigationTest(unittest.TestCase):
         self.assertFalse(self.uart.running)
         self.assertEqual('NAVIGATION_COMMAND_EXPIRED', self.bridge.status()['last_revoke_reason'])
         self.assertFalse(self.bridge.status()['command_link_live'])
+        self.send(self.drive)
+        self.assertFalse(self.uart.running)
         for _ in range(12):
             self.advance(.06)
             self.bridge.tick()
-        self.send(self.drive)
-        self.assertFalse(self.uart.running)
-        self.send(ZERO_TWIST)
         self.assertTrue(self.bridge.status()['stationary_ready'])
         self.send(self.drive, source=old)
         self.send(self.drive, frame='legacy-deadline-frame')
@@ -144,6 +142,39 @@ class ScanValidationTest(unittest.TestCase):
             scan.range_max, scan.ranges = 12., [float('inf'), float('nan'), 0.]
             window.scan(scan)
             self.assertIn('scan', window.failures(100 * NS))
+
+
+class ResumeTest(unittest.TestCase):
+    def test_resume_survives_lost_feedback_and_new_stop_revokes_it(self):
+        operator = SimpleNamespace(is_cancel_requested=False)
+        tasks = NavigationTasks.__new__(NavigationTasks)
+        task = tasks.task = Task('pose', operator, handle=object(), phase='paused',
+                                 confirmation_required=True, resume_requested=True)
+        tasks.web_only = False
+        tasks.owner_live = lambda _: True
+        tasks.resume_ready = True
+        tasks.cancel_native = lambda _: None
+
+        tasks.update(1., NS, safe=False, automatic=False, settled=True, local_costmap=0, active={},
+                     recovery_reason='Waiting for Motor Bridge status')
+        self.assertTrue(task.resume_requested)
+        self.assertEqual('Waiting for Motor Bridge status', task.resume_waiting)
+        tasks.hold('Operator requested STOP', confirmation=True, retire=True)
+        tasks.update(2., 2 * NS, safe=True, automatic=True, settled=True, local_costmap=0, active={})
+        self.assertFalse(task.resume_requested)
+        self.assertEqual('paused', task.phase)
+
+    def test_confirmed_resume_does_not_wait_for_a_costmap_publication_after_a_link_gap(self):
+        operator = SimpleNamespace(is_cancel_requested=False)
+        tasks = NavigationTasks.__new__(NavigationTasks)
+        task = tasks.task = Task('pose', operator, handle=object(), phase='paused',
+                                 confirmation_required=True, resume_requested=True)
+        tasks.web_only = False
+        tasks.owner_live = lambda _: True
+        tasks.resume_ready = True
+        tasks.update(1., NS, safe=True, automatic=False, settled=True, local_costmap=0, active={})
+        self.assertEqual('running', task.phase)
+        self.assertEqual(NS, task.command_after_ns)
 
 
 if __name__ == '__main__':

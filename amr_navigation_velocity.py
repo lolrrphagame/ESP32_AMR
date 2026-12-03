@@ -4,20 +4,17 @@ import argparse
 from hashlib import sha256
 from pathlib import Path
 import json
-import math
 import time
 
 from amr_ground_protocol import (AuthorityError, CLOCK_OFFSET_NS, DDSStamp,
                                  DEADMAN_NS, NS, STATUS_TOPIC, command_qos, metadata_executor)
+from amr_manual_safety import SCAN_MAX_AGE_NS
 from amr_navigation_link import (BRIDGE_NODE, COMMAND_FRAME, CONTROLLER_TOPIC, MOTOR_TOPIC, NAVIGATION_STATE,
-                                 SOURCE_NODE, ZERO_TWIST, FeedbackWindow, VelocityReader, endpoint,
-                                 valid_pose)
+                                 SOURCE_NODE, ZERO_TWIST, VelocityReader, endpoint, usable_scan)
 from amr_ros2_bridge_v3 import wheel_targets
 
 from amr_navigation_task import (ACCEPTED, ACTIONS, CANCELING, EXECUTING, FOLLOW_PATH,
                                  NATIVE_PREFIX, NAVIGATE, WAYPOINTS, NavigationTasks)
-
-COSTMAPS = {'local_costmap': 500_000_000, 'global_costmap': 900_000_000}
 
 
 def stamp_ns(stamp):
@@ -26,100 +23,6 @@ def stamp_ns(stamp):
 
 def goal_id(info):
     return bytes(info.goal_id.uuid)
-
-
-class NavigationFeedback(FeedbackWindow):
-    lifetime = {**FeedbackWindow.lifetime, 'odom_tf': FeedbackWindow.lifetime['odom']}
-
-    def __init__(self, tolerance):
-        super().__init__(tolerance)
-        self.stamps['odom_tf'] = 0
-        self.invalid = {}
-        self.invalid_since_check = {}
-        self.scan_timing = None
-
-    def timed(self, callback, topic, msg, metadata):
-        callback(msg)
-        if topic == '/odom':
-            self.odom_timing = self.timing(msg.header, metadata)
-        elif topic == '/tf':
-            for transform in msg.transforms:
-                if (transform.header.frame_id, transform.child_frame_id) == ('odom', 'base_link'):
-                    self.odom_tf_timing = self.timing(transform.header, metadata)
-
-    @staticmethod
-    def timing(header, metadata):
-        source = metadata.get('source_timestamp', 0) if metadata else 0
-        received = metadata.get('received_timestamp', 0) if metadata else 0
-        if source > 0 and received > 0:
-            return ((source - stamp_ns(header.stamp)) / 1e6, (received - source) / 1e6,
-                    (time.time_ns() - received) / 1e6)
-        return None
-
-    def scan_with_timing(self, msg, metadata):
-        wall = time.time_ns()
-        self.scan(msg)
-        if self.invalid.get('scan') == 'invalid sample':
-            reason = (f'invalid LaserScan range_min={msg.range_min:g}, '
-                      f'range_max={msg.range_max:g}, beams={len(msg.ranges)}')
-            self.invalid['scan'] = self.invalid_since_check['scan'] = reason
-        self.scan_timing = None
-        if metadata and metadata.get('source_timestamp', 0) > 0 and metadata.get('received_timestamp', 0) > 0:
-            source, received = metadata['source_timestamp'], metadata['received_timestamp']
-            acquisition_ms = (source - stamp_ns(msg.header.stamp)) / 1e6
-            self.scan_timing = (msg.scan_time * 1000, acquisition_ms, (received - source) / 1e6,
-                                (wall - received) / 1e6, (wall - stamp_ns(msg.header.stamp)) / 1e6)
-
-    def record(self, key, header, offset=0, *, valid=True):
-        stamp = stamp_ns(header.stamp) - offset
-        wall = time.time_ns()
-        # Wheel and LiDAR stamps originate on the Pi. AMCL publishes locally.
-        skew = 0 if key == 'localization' else CLOCK_OFFSET_NS
-        super().record(key, header, offset, valid=valid)
-        if valid and 0 < stamp <= wall + skew:
-            self.stamps[key] = stamp
-            self.invalid.pop(key, None)
-        else:
-            self.stamps[key] = 0
-            self.invalid[key] = (f'future timestamp ({(stamp - wall) / 1e6:.1f} ms)'
-                                 if valid and stamp > wall + skew else 'invalid sample')
-            self.invalid_since_check[key] = self.invalid[key]
-
-    def odom(self, msg):
-        pose = msg.pose.pose
-        twist = msg.twist.twist
-        valid = (msg.header.frame_id == 'odom' and msg.child_frame_id == 'base_link'
-                 and valid_pose(pose.position, pose.orientation)
-                 and all(math.isfinite(getattr(vector, axis))
-                         for vector in (twist.linear, twist.angular) for axis in 'xyz'))
-        self.record('odom', msg.header, valid=valid)
-        if not valid:
-            self.invalid['odom'] = (f'frames {msg.header.frame_id!r}/{msg.child_frame_id!r}'
-                                    if (msg.header.frame_id, msg.child_frame_id) != ('odom', 'base_link')
-                                    else 'nonfinite odometry or invalid quaternion')
-            self.invalid_since_check['odom'] = self.invalid['odom']
-
-    def tf(self, msg):
-        super().tf(msg)
-        for transform in msg.transforms:
-            if (transform.header.frame_id, transform.child_frame_id) == ('odom', 'base_link'):
-                self.record('odom_tf', transform.header,
-                            valid=valid_pose(transform.transform.translation, transform.transform.rotation))
-
-    def describe(self, key, wall):
-        text = super().describe(key, wall)
-        if key in self.invalid:
-            return f'{text} ({self.invalid[key]})'
-        timing = getattr(self, key + '_timing', None)
-        if key in ('odom', 'odom_tf') and timing is not None:
-            production, dds, executor = timing
-            return (f'{text}, source_pipeline_ms={production:.1f}, DDS_ms={dds:.1f}, '
-                    f'executor_ms={executor:.1f}')
-        if key == 'scan' and self.scan_timing is not None:
-            scan, acquisition, dds, queue, receipt_age = self.scan_timing
-            return (f'{text}, scan_time_ms={scan:.1f}, stamp_to_publish_ms={acquisition:.1f}, '
-                    f'dds_ms={dds:.1f}, executor_ms={queue:.1f}, age_at_callback_ms={receipt_age:.1f}')
-        return text
 
 
 def native_goal(task, active):
@@ -151,16 +54,19 @@ def native_goal(task, active):
 
 
 class NavigationVelocity:
-    def __init__(self, node, reader_node, executor, library, tolerance, *, web_only, stationary_only, rviz_owner=False, map_file=None):
+    def __init__(self, node, reader_node, executor, library, *, web_only, stationary_only,
+                 rviz_owner=False, map_file=None, start_nav2=False):
         from action_msgs.msg import GoalStatusArray
         from action_msgs.srv import CancelGoal
         from geometry_msgs.msg import PolygonStamped, Twist, TwistStamped
         from lifecycle_msgs.msg import State, TransitionEvent
         from lifecycle_msgs.srv import GetState
         from nav_msgs.msg import Path as RosPath
+        from nav2_msgs.srv import ManageLifecycleNodes
         from rclpy.qos import qos_profile_sensor_data
         from rclpy.qos import qos_profile_action_status_default
         from rclpy.time import Time
+        from sensor_msgs.msg import LaserScan
         from std_msgs.msg import String
         from tf2_ros import Buffer, TransformListener
 
@@ -169,20 +75,15 @@ class NavigationVelocity:
         self.publisher = node.create_publisher(TwistStamped, MOTOR_TOPIC, command_qos())
         self.readiness = node.create_publisher(String, NAVIGATION_STATE, qos_profile_action_status_default)
         self.twist_message, self.string_message = TwistStamped, String
-        self.feedback = NavigationFeedback(tolerance)
-        def feedback_subscription(kind, topic, callback, qos):
-            if topic == '/scan':
-                return executor.subscribe(node, kind, topic, self.feedback.scan_with_timing, qos)
-            return executor.subscribe(node, kind, topic,
-                                      lambda msg, info: self.feedback.timed(callback, topic, msg, info), qos)
-
-        self.feedback.subscribe(node, feedback_subscription)
-        # Humble publishes this after updating layers. Use the DDS publication
-        # stamp because its header carries the robot pose's measurement time.
-        for name in COSTMAPS:
-            executor.subscribe(
-                node, PolygonStamped, f'/{name}/published_footprint',
-                lambda msg, metadata, key=name: self.costmap_updated(key, metadata), 1)
+        # Humble's ObservationBuffer tracks arrival, so a late or malformed
+        # sweep can make the layer look current. Verify acquisition here.
+        self.scan_stamp = 0
+        self.scan_usable = False
+        node.create_subscription(LaserScan, '/scan', self.scan, qos_profile_sensor_data)
+        # Require one native layer update after a safety hold, without an
+        # independent watchdog on periodic costmap publications.
+        executor.subscribe(node, PolygonStamped, '/local_costmap/published_footprint',
+                           self.costmap_updated, 1)
         self.buffer = Buffer()
         self.listener = TransformListener(self.buffer, node, spin_thread=False)
         self.time = Time
@@ -206,8 +107,10 @@ class NavigationVelocity:
         self.drive = {}
         self.drive_writer = b''
         self.last_bridge_event = 0
-        self.costmap_updates = dict.fromkeys(COSTMAPS, 0)
+        self.last_tick = time.monotonic()
+        self.local_costmap_stamp = 0
         self.bridge_writer = None
+        self.bridge_discovered = False
         self.controller = None
         self.last_motion = 0
         self.last_controller_stamp = 0
@@ -220,9 +123,15 @@ class NavigationVelocity:
         self.active_state = State.PRIMARY_STATE_ACTIVE
         self.lifecycle = {}
         self.lifecycle_pending = {}
+        self.lifecycle_poll = 0.
         self.lifecycle_request = GetState.Request
         self.lifecycle_clients = {name: node.create_client(GetState, f'/{name}/get_state')
-                                  for name in ('controller_server', 'planner_server', 'bt_navigator', 'waypoint_follower')}
+                                  for name in ('controller_server', 'smoother_server', 'planner_server',
+                                               'behavior_server', 'bt_navigator', 'waypoint_follower')}
+        self.startup_client = (node.create_client(ManageLifecycleNodes, '/lifecycle_manager_navigation/manage_nodes')
+                               if start_nav2 else None)
+        self.startup_discovered = None
+        self.startup_error = ''
         for name in self.lifecycle_clients:
             def transition(message, server=name):
                 self.lifecycle[server] = message.goal_state.id
@@ -273,23 +182,16 @@ class NavigationVelocity:
         self.clear_finished_paths()
         self.paths[topic].publish(msg)
 
-    def costmap_updated(self, name, metadata):
+    def scan(self, msg):
+        self.scan_stamp = stamp_ns(msg.header.stamp)
+        self.scan_usable = usable_scan(msg)
+
+    def costmap_updated(self, _, metadata):
         source = metadata.get('source_timestamp', 0) if metadata else 0
-        if self.costmap_updates[name] < source <= time.time_ns():
-            self.costmap_updates[name] = source
+        if self.local_costmap_stamp < source <= time.time_ns():
+            self.local_costmap_stamp = source
 
-    def costmap_stamp(self, wall):
-        stamps = []
-        for name, limit in COSTMAPS.items():
-            stamp = self.costmap_updates[name]
-            if (not 0 <= wall - stamp < limit
-                    or not endpoint(self.node, f'/{name}/published_footprint', name, f'/{name}')):
-                return 0
-            stamps.append(stamp)
-        return min(stamps)
-
-    def lifecycle_ready(self):
-        # Seed from GetState on discovery. Subsequent updates come from native transitions.
+    def poll_lifecycle(self):
         for name, client in self.lifecycle_clients.items():
             pending = self.lifecycle_pending.get(name)
             if not client.service_is_ready():
@@ -297,13 +199,35 @@ class NavigationVelocity:
                 if pending is not None:
                     pending.cancel()
                     del self.lifecycle_pending[name]
-            elif pending is not None and pending.done():
-                result = pending.result()
-                if result is not None:
-                    self.lifecycle.setdefault(name, result.current_state.id)
+            elif pending is not None:
+                if not pending.done():
+                    pending.cancel()
+                elif pending.exception() is None:
+                    result = pending.result()
+                    if result is not None and self.lifecycle.get(name) != self.active_state:
+                        self.lifecycle[name] = result.current_state.id
                 del self.lifecycle_pending[name]
-            elif name not in self.lifecycle and pending is None:
+            elif pending is None and self.lifecycle.get(name) != self.active_state:
                 self.lifecycle_pending[name] = client.call_async(self.lifecycle_request())
+
+    def lifecycle_ready(self, now):
+        # Wait for round-trip discovery before asking the native manager to
+        # configure its servers. The manager owns the transition order.
+        if now >= self.lifecycle_poll:
+            self.lifecycle_poll = now + .25
+            self.poll_lifecycle()
+        if (self.startup_client is not None and self.startup_client.service_is_ready()
+                and len(self.lifecycle) == len(self.lifecycle_clients)):
+            if self.startup_discovered is None:
+                self.startup_discovered = now
+            elif now - self.startup_discovered >= 1.:
+                client, self.startup_client = self.startup_client, None
+                request = client.srv_type.Request()
+                request.command = request.STARTUP
+                def started(future):
+                    if future.exception() is not None or not future.result().success:
+                        self.startup_error = 'Nav2 Lifecycle Manager could not start all servers'
+                client.call_async(request).add_done_callback(started)
         return all(self.lifecycle.get(name) == self.active_state for name in self.lifecycle_clients)
 
     def bridge_status(self, message, metadata):
@@ -313,9 +237,11 @@ class NavigationVelocity:
             return
         if (isinstance(status, dict) and status.get('navigation_input') == 'twist_stamped'
                 and type(status.get('status_stamp_ns')) is int and metadata):
-            self.drive = status
             # Humble's Python binding may expose timestamps without a publisher GID.
             gid = metadata.get('publisher_gid')
+            if not gid and not self.bridge_discovered:
+                return
+            self.drive = status
             self.drive_writer = bytes(gid) if gid else self.bridge_writer
 
     def cancel(self, active, now):
@@ -344,22 +270,28 @@ class NavigationVelocity:
     def tick(self):
         wall, now = time.time_ns(), time.monotonic()
         bridge_writer = endpoint(self.node, STATUS_TOPIC, BRIDGE_NODE)
-        controller = self.reader.local_writer('controller_server')
+        self.bridge_discovered = bridge_writer is not None
+        if bridge_writer is None and not self.node.get_publishers_info_by_topic(STATUS_TOPIC):
+            bridge_writer = self.bridge_writer
+        controller = self.reader.local_writer('controller_server', self.controller)
         writer_changed = ((bridge_writer is not None and self.bridge_writer not in (None, bridge_writer))
-                          or (self.controller is not None and self.controller != controller))
+                          or (controller is not None and self.controller not in (None, controller)))
         self.bridge_writer = bridge_writer or self.bridge_writer
-        self.controller = controller
+        self.controller = controller or self.controller
         drive = self.drive if bridge_writer and self.drive_writer == bridge_writer else {}
-        bridge_age = wall - drive.get('status_stamp_ns', 0)
+        bridge_stamp = drive.get('status_stamp_ns', 0)
+        bridge_age = wall - bridge_stamp
         bridge_live = -CLOCK_OFFSET_NS <= bridge_age < DEADMAN_NS
+        # A stopped local supervisor cannot account for motion while it was
+        # suspended. A gap in remote DDS delivery can recover on the same GID.
+        supervision_lost = now - self.last_tick >= 2 * DEADMAN_NS / NS
+        self.last_tick = now
         if bridge_live:
             self.tasks.automatic_enabled = (drive.get('automatic_recovery') is True
                                             and drive.get('estop_monitored') is True)
         fault = (drive.get('fault_latched') is True or drive.get('firmware_fault') is True
                  or drive.get('encoder_continuity_valid') is False
                  or drive.get('uart_link_ready') is False)
-        link_lost = (not -CLOCK_OFFSET_NS <= bridge_age < 2 * DEADMAN_NS
-                     or bridge_live and wall - drive.get('last_command_ns', 0) >= 2 * DEADMAN_NS)
         bridge_ok = bridge_live and drive.get('navigation_authorized') is True
         event = drive.get('last_revoke_ns', 0)
         command_expired = bridge_live and event > self.last_bridge_event
@@ -372,29 +304,29 @@ class NavigationVelocity:
         following = [entry.goal_info for entry in active[FOLLOW_PATH] if entry.status == EXECUTING]
         follow = following[0] if len(following) == 1 else None
         stationary = self.stationary_only or drive.get('stationary_only')
-        nav_ok = self.lifecycle_ready() and controller is not None
-        failed = self.feedback.failures(wall)
-        invalid = self.feedback.invalid_since_check
-        problems = [self.feedback.describe(key, wall) for key in failed]
-        problems.extend(f'{key}: {reason}' for key, reason in invalid.items() if key not in failed)
-        invalid_sample = bool(invalid)
-        invalid.clear()
-        tf_ok = self.buffer.can_transform('map', 'laser_frame', self.latest_time)
-        if not tf_ok:
-            problems.append('TF map → laser_frame unavailable')
-        costmaps = self.costmap_stamp(wall)
-        if not costmaps:
-            problems.append('Costmap updates unavailable')
+        nav_ok = self.lifecycle_ready(now) and controller is not None
+        scan_age = wall - self.scan_stamp
+        scan_ok = self.scan_usable and -CLOCK_OFFSET_NS <= scan_age < SCAN_MAX_AGE_NS
+        # A cached TF lookup is useful for initial pose admission. Once
+        # executing, leave the transforms consumed by control to Nav2.
+        localized = task is not None or self.buffer.can_transform('map', 'laser_frame', self.latest_time)
+        problems = []
+        if not scan_ok:
+            age = f'{scan_age / 1e6:.1f}' if self.scan_stamp else 'missing'
+            problems.append(f'LiDAR unavailable: usable={self.scan_usable} age_ms={age}')
+        if not localized:
+            problems.append('Initial pose or TF map → laser_frame unavailable')
         if not nav_ok:
-            problems.append('Nav2 or controller unavailable')
+            problems.append(self.startup_error or 'Nav2 or controller unavailable')
         if not bridge_ok:
-            problems.append('Motor Bridge waiting for fresh commands and STOP')
+            problems.append('Waiting for Motor Bridge status' if not bridge_live else
+                            'Motor Bridge is not available for Navigation')
         if stationary:
             problems.append('Stationary-only bringup')
         if fault:
             problems.append(drive.get('fault_reason') or 'Motor Bridge fault')
-        if writer_changed or link_lost or forbidden:
-            problems.append('Navigation control link or writer lost')
+        if writer_changed or supervision_lost or forbidden:
+            problems.append('Motor bridge supervision or control writer lost')
         if command_expired:
             problems.append(drive.get('last_revoke_reason') or 'Motor command watchdog stopped motion')
 
@@ -412,19 +344,15 @@ class NavigationVelocity:
                     self.last_controller_stamp = stamp.source
                     command = sample.components, stamp.source
 
-        command_gap = (task is not None and task.handle is not None and info is not None and follow is not None
-                       and self.last_controller_stamp > max(task.dispatch_ns, stamp_ns(follow.stamp))
-                       and wall - self.last_controller_stamp >= DEADMAN_NS)
-        if command_gap:
-            problems.append('Nav2 controller command expired')
-        healthy = bool(nav_ok and bridge_ok and not stationary and not fault and not forbidden
-                       and not (failed or invalid_sample) and tf_ok and costmaps)
-        safety_event = (writer_changed or link_lost or stationary or forbidden or fault
+        healthy = nav_ok and bridge_ok and not stationary and not fault and not forbidden and scan_ok and localized
+        safety_event = (writer_changed or supervision_lost or stationary or forbidden or fault
                         or (command_expired and drive.get('last_revoke_reason') != 'NAVIGATION_COMMAND_EXPIRED'))
         if safety_event:
-            self.tasks.hold(', '.join(problems) or 'Navigation authority lost', confirmation=True, retire=True)
-        elif not healthy or command_gap or command_expired:
-            self.tasks.hold(', '.join(problems), confirmation=not self.tasks.automatic_enabled)
+            self.tasks.hold(', '.join(problems) or 'Navigation authority lost', confirmation=True, retire=True,
+                            wait_for_costmap=not scan_ok)
+        elif not healthy or command_expired:
+            self.tasks.hold(', '.join(problems), confirmation=not self.tasks.automatic_enabled,
+                            wait_for_costmap=not scan_ok)
         if forbidden or (task and task.phase != 'running' and task.handle is None
                          and task.native_status in ('unavailable', 'rejected')):
             self.cancel(active, now)
@@ -433,9 +361,10 @@ class NavigationVelocity:
                    and drive.get('stop_verified') is True)
         if task and task.phase != 'running':
             settled = settled and drive['status_stamp_ns'] > task.stopped_after + CLOCK_OFFSET_NS
-        self.tasks.update(now, wall, safe=healthy and not safety_event and not command_expired and not command_gap,
+        self.tasks.update(now, wall, safe=healthy and not safety_event and not command_expired,
                           automatic=bridge_live and self.tasks.automatic_enabled and not fault,
-                          settled=settled, local_costmap=self.costmap_updates['local_costmap'], active=active)
+                          settled=settled, local_costmap=self.local_costmap_stamp, active=active,
+                          recovery_reason=', '.join(problems))
 
         holding = task is not None and task.phase != 'running'
         allowed = (healthy and not safety_event and not command_expired and info and follow and task is self.tasks.task
@@ -483,7 +412,7 @@ class NavigationVelocity:
         ))))
 
 
-def run(library, tolerance, web_only, stationary_only, rviz_owner, map_file):
+def run(library, web_only, stationary_only, rviz_owner, map_file, start_nav2):
     import rclpy
     from rclpy.executors import ExternalShutdownException
     from rclpy.utilities import get_rmw_implementation_identifier
@@ -495,8 +424,9 @@ def run(library, tolerance, web_only, stationary_only, rviz_owner, map_file):
     reader = rclpy.create_node('amr_controller_velocity_reader')
     executor = metadata_executor()
     try:
-        NavigationVelocity(node, reader, executor, library, tolerance, web_only=web_only,
-                           stationary_only=stationary_only, rviz_owner=rviz_owner, map_file=map_file)
+        NavigationVelocity(node, reader, executor, library, web_only=web_only,
+                           stationary_only=stationary_only, rviz_owner=rviz_owner, map_file=map_file,
+                           start_nav2=start_nav2)
         executor.add_node(node)
         executor.spin()
     except (KeyboardInterrupt, ExternalShutdownException):
@@ -511,10 +441,10 @@ def run(library, tolerance, web_only, stationary_only, rviz_owner, map_file):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--library', required=True)
-    parser.add_argument('--amcl-tolerance', type=float, required=True)
+    parser.add_argument('--start-nav2', action='store_true')
     parser.add_argument('--web-control', action='store_true')
     parser.add_argument('--stationary-only', action='store_true')
     parser.add_argument('--rviz-owner', action='store_true')
     parser.add_argument('--map-file')
     args = parser.parse_args()
-    run(args.library, args.amcl_tolerance, args.web_control, args.stationary_only, args.rviz_owner, args.map_file)
+    run(args.library, args.web_control, args.stationary_only, args.rviz_owner, args.map_file, args.start_nav2)

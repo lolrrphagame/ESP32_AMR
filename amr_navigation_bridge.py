@@ -9,7 +9,7 @@ from amr_ground_protocol import (AuthorityError, CLOCK_OFFSET_NS, DDSStamp,
                                  DEADMAN_NS, NS, STATUS_TOPIC, telemetry_qos)
 from amr_manual_safety import SCAN_MAX_AGE_NS, safe_directions, scan_stamp
 from amr_manual_velocity import MANUAL_NODE, MANUAL_TOPIC, manual_press
-from amr_navigation_link import (BRIDGE_NODE, COMMAND_FRAME, MOTOR_TOPIC, SOURCE_NODE,
+from amr_navigation_link import (ANGULAR_SPEEDS, BRIDGE_NODE, COMMAND_FRAME, LINEAR_SPEEDS, MOTOR_TOPIC, SOURCE_NODE,
                                  EstopContact, VelocityReader, endpoint)
 from amr_ros2_bridge_v3 import CPR, DEADMAN_S, LOOP_PERIOD_S, MIN_ACTIVE_RPM, ProtocolError, State, directions
 from amr_ros2_bridge_v3_1 import exclusive_uart
@@ -88,6 +88,9 @@ class ContinuousBridge(BridgeV33):
                     'adapter_receipt_age_s', 'pi_nav2', 'clock_status', 'clock_proof_age_s',
                     'source_age_s', 'stationary_source_cutoff_ns'):
             status.pop(key, None)
+        status['speed_choices'] = dict(linear=LINEAR_SPEEDS, angular=ANGULAR_SPEEDS,
+                                       manual_default=(LINEAR_SPEEDS[0], ANGULAR_SPEEDS[-1]),
+                                       navigation_default=(LINEAR_SPEEDS[-1], ANGULAR_SPEEDS[-1]))
         return status
 
 
@@ -102,7 +105,6 @@ class NavigationBridge(ContinuousBridge):
         self.auto_resume = auto_resume
         self.refresh_command = refresh_command
         self.writer = None
-        self.neutral_seen = False
         self.command_stamp_ns = 0
         self.link_until = 0.
         self.last_revoke_reason = None
@@ -110,7 +112,6 @@ class NavigationBridge(ContinuousBridge):
         self.command_dds_ms = self.command_to_uart_ms = self.uart_velocity_ms = None
 
     def interrupt(self, reason):
-        self.neutral_seen = False
         self.link_until = 0.
         self.low_inhibited = False
         moving = self.command_at is not None or self.state in ACTIVE
@@ -125,9 +126,11 @@ class NavigationBridge(ContinuousBridge):
             self.interrupt('NAVIGATION_COMMAND_EXPIRED')
 
     def update_writer(self, writer):
-        if self.writer is not None and writer != self.writer:
-            self.interrupt('NAVIGATION_WRITER_CHANGED')
-        self.writer = writer
+        if writer != self.writer:
+            if self.writer is not None:
+                self.interrupt('NAVIGATION_WRITER_CHANGED')
+            self.source_cutoff = self.wall_ns()
+            self.writer = writer
 
     def receive(self, sample):
         self.expire()
@@ -152,8 +155,6 @@ class NavigationBridge(ContinuousBridge):
         self.command_dds_ms = (dds.received - dds.source) / 1e6
         self.link_until = now + (DEADMAN_NS - age) / NS
         if not any(sample.components):
-            # A new writer or an expired stream must first observe a fresh zero.
-            self.neutral_seen = True
             self.zero_after_inhibit = True
             self.reentry = None
             self.requested, self.limited, self.limited_body = requested, limited, body
@@ -161,8 +162,9 @@ class NavigationBridge(ContinuousBridge):
             if self.command_at is not None or self.state in ACTIVE:
                 self.begin_stop('NORMAL_ZERO')
             return
-        if (not self.neutral_seen or self.stationary_only or self.state not in (*ACTIVE, State.READY)
-                or sample.stamp <= self.source_cutoff + CLOCK_OFFSET_NS):
+        if (self.stationary_only or self.state not in (*ACTIVE, State.READY)
+                or sample.stamp <= self.source_cutoff + CLOCK_OFFSET_NS
+                or self.state == State.READY and self.command_at is None and not self.stop_verified):
             return
         self.requested, self.limited, self.limited_body = requested, limited, body
         self.requested_body = (sample.components[0], sample.components[5])
@@ -195,7 +197,7 @@ class NavigationBridge(ContinuousBridge):
     def status(self):
         status = super().status()
         linked = self.writer is not None and self.now() < self.link_until
-        authorized = (linked and self.neutral_seen and not self.stationary_only
+        authorized = (self.writer is not None and not self.stationary_only
                       and self.state in (*ACTIVE, State.READY, State.STOPPING)
                       and self.uart_startup_state == 'LINK_READY' and self.encoder_valid)
         status.update(
@@ -381,7 +383,8 @@ def run(port, library, stationary_only, estop_gpio, manual=False, auto_resume=Fa
             def read_command(*, check_writer=True):
                 try:
                     if check_writer:
-                        bridge.update_writer(endpoint(reader_node, topic, source))
+                        previous = None if manual else bridge.writer
+                        bridge.update_writer(endpoint(reader_node, topic, source, previous=previous))
                     sample = reader.read()
                     if sample:
                         bridge.receive(sample)

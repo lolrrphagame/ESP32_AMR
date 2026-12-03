@@ -5,7 +5,8 @@ import json
 import time
 
 from amr_ground_protocol import CLOCK_OFFSET_NS, DEADMAN_NS, NS, STATUS_TOPIC, command_qos
-from amr_navigation_link import BRIDGE_NODE, NAVIGATION_STATE, VelocityReader, ZERO_TWIST, endpoint
+from amr_navigation_link import (ANGULAR_SPEEDS, BRIDGE_NODE, LINEAR_SPEEDS, NAVIGATION_STATE,
+                                 VelocityReader, ZERO_TWIST, endpoint)
 
 INTENT_TOPIC = '/amr/manual_intent'
 WEB_INTENT_TOPIC = '/amr/manual_web_intent'
@@ -23,7 +24,7 @@ def manual_press(sample):
     if not 0 < press <= sample.stamp:
         return None
     v, _, _, _, _, w = sample.components
-    allowed = ((abs(v) in (.045, .05) and w == 0.) or (v == 0. and abs(w) in (0., .25)))
+    allowed = ((abs(v) in LINEAR_SPEEDS and w == 0.) or (v == 0. and abs(w) in (0., *ANGULAR_SPEEDS)))
     return press if allowed and sample.components == (v, 0., 0., 0., 0., w) else None
 
 

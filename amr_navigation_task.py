@@ -38,7 +38,10 @@ class Task:
     stopped_after: int = 0
     sent_at: float = 0.
     confirmation_required: bool = False
+    confirmation_after_ns: int = 0
     resume_requested: bool = False
+    resume_waiting: str = ''
+    wait_for_costmap: bool = False
     retire_native: bool = False
     command_after_ns: int = 0
     retry_at: float = 0.
@@ -236,11 +239,11 @@ class NavigationTasks:
             # Humble does not expose a planner error code on NavigateToPose.
             # An abort can be retried from fresh Nav2 inputs at a bounded rate.
             recoverable = response is not None and (
-                status == ABORTED or task.phase == 'paused' and status in (SUCCEEDED, CANCELED))
+                status in (ABORTED, CANCELED) or task.phase == 'paused' and status == SUCCEEDED)
             reason = ('Waiting for safe path' if status == ABORTED else
                       f'Native Nav2 result: {task.native_status}')
             self.hold(reason, confirmation=not (recoverable and self.automatic_enabled))
-            task.retry_at = time.monotonic() + RETRY_DELAY_S if status == ABORTED else 0.
+            task.retry_at = time.monotonic() + RETRY_DELAY_S if recoverable else 0.
 
     def finish(self, task, status, response=None, *, reason=None):
         if task.operator.is_cancel_requested:
@@ -279,7 +282,7 @@ class NavigationTasks:
 
             pending.add_done_callback(canceled)
 
-    def hold(self, reason, *, confirmation=False, retire=False):
+    def hold(self, reason, *, confirmation=False, retire=False, wait_for_costmap=False):
         task = self.task
         if task is None or task.phase == 'canceling':
             return
@@ -288,10 +291,12 @@ class NavigationTasks:
         if not task.confirmation_required or (confirmation and retire):
             task.reason = reason
         task.confirmation_required |= confirmation
+        task.wait_for_costmap |= wait_for_costmap
         task.retire_native |= retire
         task.phase = 'paused'
         if confirmation and retire:
             task.resume_requested = False
+            task.confirmation_after_ns = time.monotonic_ns()
         self.resume_ready = False
 
     def cancel_task(self):
@@ -320,12 +325,11 @@ class NavigationTasks:
             response.message = 'Resume requires a retained task, fresh feedback and verified STOP'
             return response
         task.resume_requested = True
-        response.success, response.message = True, 'Resume requested'
+        response.success, response.message = True, 'Resume queued; waiting for safe motion'
         return response
 
-    def update(self, now, wall, *, safe, automatic, settled, local_costmap, active):
+    def update(self, now, wall, *, safe, automatic, settled, local_costmap, active, recovery_reason=''):
         task = self.task
-        was_resume_ready = self.resume_ready
         self.resume_ready = False
         if task is None:
             return
@@ -349,8 +353,8 @@ class NavigationTasks:
                 self.hold('Operator requested STOP', confirmation=True, retire=True)
             if resume > task.web_resume_seen:
                 task.web_resume_seen = resume
-                if (resume > stop and was_resume_ready and task.phase == 'paused'
-                        and 0 <= time.monotonic_ns() - resume < 250_000_000):
+                if (owner_live and resume > max(stop, task.confirmation_after_ns)
+                        and task.phase == 'paused' and task.confirmation_required):
                     task.resume_requested = True
 
         if not owner_live:
@@ -363,16 +367,21 @@ class NavigationTasks:
             self.cancel_native(task)
         if not safe:
             task.recovered_at = 0
-            task.resume_requested = False
+            task.resume_waiting = recovery_reason or 'Waiting for safe navigation inputs'
             return
-        if not task.recovered_at:
+        if task.wait_for_costmap and not task.recovered_at:
             task.recovered_at = wall
-        if not settled or local_costmap <= task.recovered_at:
+        if not settled:
+            task.resume_waiting = 'Waiting for measured STOP'
+            return
+        if task.wait_for_costmap and local_costmap <= task.recovered_at:
+            task.resume_waiting = 'Waiting for local costmap update after LiDAR recovery'
             return
 
         can_continue = task.handle is not None and not task.retire_native
         can_restart = task.accepted and task.handle is None and not any(active.values())
         if not (can_continue or can_restart):
+            task.resume_waiting = 'Waiting for the previous native action to settle'
             return
         self.resume_ready = task.confirmation_required and (owner_live or self.web_only)
         if not owner_live or not (task.resume_requested or automatic and not task.confirmation_required):
@@ -383,6 +392,7 @@ class NavigationTasks:
         task.phase = 'running'
         task.reason = ''
         task.confirmation_required = task.resume_requested = False
+        task.wait_for_costmap = False
         task.recovered_at = 0
         self.resume_ready = False
         if can_restart:
@@ -400,6 +410,7 @@ class NavigationTasks:
         return dict(phase=task.phase, reason=task.reason, action=task.kind[1:],
                     started_ns=task.started_ns, dispatch_ns=task.dispatch_ns,
                     native_status=task.native_status, resume_ready=self.resume_ready,
+                    resume_waiting=task.resume_waiting if task.resume_requested and task.phase == 'paused' else None,
                     automatic=task.phase == 'paused' and not task.confirmation_required,
                     waypoint=task.current + 1, total=len(poses), poses=poses,
                     operator_id=bytes(task.operator.goal_id.uuid).hex() if self.web_only else None)
