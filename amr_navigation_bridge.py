@@ -24,6 +24,7 @@ class NavigationBridge(BridgeV33):
         self.stationary_only = stationary_only
         self.estop = estop
         self.feedback_stop_ns = 0
+        self.feedback_neutral_required = False
         self.epoch = secrets.token_hex(16)
         self.writer = None
         self.link_until = None
@@ -54,11 +55,9 @@ class NavigationBridge(BridgeV33):
                 or (self.command_at is not None and now - self.command_at >= DEADMAN_S)):
             self.revoke('NAVIGATION_COMMAND_EXPIRED')
         elif self.motion_until is not None and now >= self.motion_until:
-            if self.estop is None:
-                self.revoke('NAVIGATION_FEEDBACK_EXPIRED')
-            else:
-                self.feedback_stop_ns = self.wall_ns()
-                self.begin_stop('NAVIGATION_FEEDBACK_EXPIRED')
+            self.feedback_stop_ns = self.wall_ns()
+            self.feedback_neutral_required = True
+            self.begin_stop('NAVIGATION_FEEDBACK_EXPIRED')
 
     def check_estop(self):
         if self.estop is not None and not self.estop.healthy():
@@ -103,7 +102,7 @@ class NavigationBridge(BridgeV33):
         if moving:
             self.last_source = stamp.source_ns
         # An epoch must first receive a fresh neutral sample before it can move.
-        if not connected and moving:
+        if moving and (not connected or self.feedback_neutral_required):
             return
         self.link_until = now + (DEADMAN_NS - age) / NS
         if self.stationary_only or self.state not in (*ACTIVE, State.READY):
@@ -111,6 +110,8 @@ class NavigationBridge(BridgeV33):
         self.requested, self.limited, self.limited_body = requested, limited, body
         self.requested_body = (sample.components[0], sample.components[5])
         if not moving:
+            if stamp.source_ns > self.feedback_stop_ns + CLOCK_OFFSET_NS:
+                self.feedback_neutral_required = False
             self.motion_until = None
             self.zero_after_inhibit = True
             self.reentry = None

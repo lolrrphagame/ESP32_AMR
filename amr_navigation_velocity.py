@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Stop velocity and cancel affected native actions on feedback loss and retain eligible tasks across short LiDAR gaps."""
+"""Gate Nav2 velocity and stop independently of the operator task lifecycle."""
 import argparse
-from dataclasses import dataclass
 import json
 import math
 import time
@@ -10,19 +9,13 @@ from amr_ground_protocol import (AuthorityError, CLOCK_OFFSET_NS, CommandStamp, 
                                  DEADMAN_NS, NS, STATUS_TOPIC, command_qos, metadata_executor, token_valid)
 from amr_navigation_link import (BRIDGE_NODE, CONTROLLER_TOPIC, MOTOR_TOPIC, NAVIGATION_STATE,
                                  SOURCE_NODE, ZERO_TWIST, FeedbackWindow, VelocityReader, endpoint,
-                                 is_web_goal, valid_pose, web_goal_owned)
+                                 valid_pose)
 from amr_ros2_bridge_v3 import wheel_targets
 
-NAVIGATE = '/navigate_to_pose'
-ROUTE = '/navigate_through_poses'
-WAYPOINTS = '/follow_waypoints'
-FOLLOW_PATH = '/follow_path'
-ACTIONS = (NAVIGATE, ROUTE, WAYPOINTS, FOLLOW_PATH)
-ACCEPTED, EXECUTING, CANCELING, CANCELED, ABORTED = (1, 2, 3, 5, 6)
-# The 500 ms motion deadline is unchanged. Bound task retention to two
-# observation periods to allow one new scan, a costmap cycle and UART settle.
-SCAN_HOLD_S = 1.0
-COSTMAP_FOOTPRINT = '/local_costmap/published_footprint'
+from amr_navigation_task import (ACCEPTED, ACTIONS, CANCELING, EXECUTING, FOLLOW_PATH,
+                                 NATIVE_PREFIX, NAVIGATE, WAYPOINTS, NavigationTasks)
+
+COSTMAPS = {'local_costmap': 500_000_000, 'global_costmap': 900_000_000}
 
 
 def stamp_ns(stamp):
@@ -31,17 +24,6 @@ def stamp_ns(stamp):
 
 def goal_id(info):
     return bytes(info.goal_id.uuid)
-
-
-@dataclass
-class ScanHold:
-    started: float
-    goal: bytes
-    watched: frozenset
-    scan_stamp: int
-    child: bytes | None
-    recovered_at: int = 0
-    canceled: bool = False
 
 
 class NavigationFeedback(FeedbackWindow):
@@ -57,6 +39,10 @@ class NavigationFeedback(FeedbackWindow):
     def scan_with_timing(self, msg, metadata):
         wall = time.time_ns()
         self.scan(msg)
+        if self.invalid.get('scan') == 'invalid sample':
+            reason = (f'invalid LaserScan range_min={msg.range_min:g}, '
+                      f'range_max={msg.range_max:g}, beams={len(msg.ranges)}')
+            self.invalid['scan'] = self.invalid_since_check['scan'] = reason
         self.scan_timing = None
         if metadata and metadata.get('source_timestamp', 0) > 0 and metadata.get('received_timestamp', 0) > 0:
             source, received = metadata['source_timestamp'], metadata['received_timestamp']
@@ -111,54 +97,32 @@ class NavigationFeedback(FeedbackWindow):
         return text
 
 
-class GoalAdmission:
-    """Native status is used only to retire old motion and enforce the selected interface."""
-
-    def __init__(self, web_only):
-        self.web_only = web_only
-        self.cutoff = time.time_ns()
-        self.recovering = True
-
-    def recover(self, healthy, active, wall):
-        if not healthy:
-            self.recovering = True
-        if self.recovering and healthy and not any(active.values()):
-            self.cutoff = wall
-            self.recovering = False
-        return not self.recovering
-
-    def select(self, active):
-        roots = {name: entries for name, entries in active.items() if entries and name != FOLLOW_PATH}
-        if not roots:
-            return None, bool(active.get(FOLLOW_PATH))
-        if WAYPOINTS in roots and ROUTE not in roots:
-            # Native Waypoint Follower is the parent of its NavigateToPose goals.
-            roots.pop(NAVIGATE, None)
-        elif len(roots) != 1:
+def native_goal(task, active):
+    """Only the dispatched root and the stock follower's pose child can drive."""
+    roots = {key: entries for key, entries in active.items() if entries and key != FOLLOW_PATH}
+    if task and task.kind == WAYPOINTS:
+        children = roots.pop(NAVIGATE, ())
+        if len(children) > 1:
             return None, True
-        name, entries = next(iter(roots.items()))
-        for entry in entries:
-            info = entry.goal_info
-            if stamp_ns(info.stamp) <= self.cutoff:
+        if children:
+            child_id = goal_id(children[0].goal_info)
+            parents = roots.get(WAYPOINTS, ())
+            if len(parents) == 1 and goal_id(parents[0].goal_info) == task.native_id:
+                task.child_id = child_id
+            elif child_id != task.child_id:
                 return None, True
-            if self.web_only:
-                if not web_goal_owned(info.goal_id):
-                    return None, True
-            elif is_web_goal(info.goal_id):
-                return None, True
-        if name == WAYPOINTS:
-            # The stock follower creates ordinary child IDs under the RViz owner.
-            # Web sends NavigateThroughPoses, whose UUID retains its backend lease.
-            if self.web_only or any(is_web_goal(entry.goal_info.goal_id) for entry in active.get(NAVIGATE, ())):
-                return None, True
-        executing = [entry for entry in entries if entry.status == EXECUTING]
-        if any(entry.status == CANCELING for entry in entries) or len(executing) != 1:
-            return None, False
-        return executing[0].goal_info, False
+    if not roots:
+        return None, bool(active[FOLLOW_PATH]) and task is None
+    if task is None or set(roots) != {task.kind} or len(roots[task.kind]) != 1:
+        return None, True
+    entry = roots[task.kind][0]
+    if goal_id(entry.goal_info) != task.native_id:
+        return None, True
+    return (entry.goal_info if entry.status == EXECUTING else None), False
 
 
 class NavigationVelocity:
-    def __init__(self, node, reader_node, executor, library, tolerance, *, web_only, stationary_only):
+    def __init__(self, node, reader_node, executor, library, tolerance, *, web_only, stationary_only, rviz_owner=False):
         from action_msgs.msg import GoalStatusArray
         from action_msgs.srv import CancelGoal
         from geometry_msgs.msg import PolygonStamped, Twist, TwistStamped
@@ -183,26 +147,27 @@ class NavigationVelocity:
         self.feedback.subscribe(node, feedback_subscription)
         # Humble publishes this after updating layers. Use the DDS publication
         # stamp because its header carries the robot pose's measurement time.
-        executor.subscribe(node, PolygonStamped, COSTMAP_FOOTPRINT, self.costmap_updated, 1)
+        for name in COSTMAPS:
+            executor.subscribe(
+                node, PolygonStamped, f'/{name}/published_footprint',
+                lambda msg, metadata, key=name: self.costmap_updated(key, metadata), 1)
         self.buffer = Buffer()
         self.listener = TransformListener(self.buffer, node, spin_thread=False)
         self.time = Time
         self.latest_time = Time()
         self.web_only = web_only and not stationary_only
         self.stationary_only = stationary_only
-        self.admission = GoalAdmission(self.web_only)
+        self.tasks = NavigationTasks(node, executor, web_only=self.web_only, rviz_owner=rviz_owner)
         self.status = {}
         self.drive = {}
         self.epoch = None
         self.feedback_stop_ns = 0
-        self.costmap_updated_ns = 0
-        self.hold = None
+        self.costmap_updates = dict.fromkeys(COSTMAPS, 0)
         self.bridge_writer = None
         self.controller = None
         self.last_motion = 0
         self.last_controller_stamp = 0
-        self.last_motion_scan_limited = False
-        self.last_motion_goal = None
+        self.last_feedback_limits = frozenset()
         self.last_publish = 0
         self.last_reason = None
         self.last_readiness = None
@@ -214,70 +179,48 @@ class NavigationVelocity:
         self.lifecycle_pending = {}
         self.lifecycle_request = GetState.Request
         self.lifecycle_clients = {name: node.create_client(GetState, f'/{name}/get_state')
-                                  for name in ('controller_server', 'bt_navigator', 'waypoint_follower')}
+                                  for name in ('controller_server', 'planner_server', 'bt_navigator', 'waypoint_follower')}
         for name in self.lifecycle_clients:
             def transition(message, server=name):
                 self.lifecycle[server] = message.goal_state.id
             node.create_subscription(TransitionEvent, f'/{name}/transition_event', transition, 10)
-        self.clients = {name: node.create_client(CancelGoal, name + '/_action/cancel_goal')
+        self.clients = {name: node.create_client(CancelGoal, self.action_name(name) + '/_action/cancel_goal')
                         for name in ACTIONS}
         for name in ACTIONS:
-            node.create_subscription(GoalStatusArray, name + '/_action/status',
+            node.create_subscription(GoalStatusArray, self.action_name(name) + '/_action/status',
                                      lambda msg, action=name: self.actions(action, msg),
                                      qos_profile_action_status_default)
         node.create_subscription(String, STATUS_TOPIC, self.bridge_status, command_qos())
         node.create_timer(.02, self.tick)
 
+    @staticmethod
+    def action_name(name):
+        return name if name == FOLLOW_PATH else NATIVE_PREFIX + name
+
     def actions(self, name, message):
-        if self.hold and any(goal_id(entry.goal_info) in self.hold.watched
-                             and (entry.status in (CANCELING, CANCELED)
-                                  or name != FOLLOW_PATH and entry.status == ABORTED)
-                             for entry in message.status_list):
-            self.hold.canceled = True
         self.status[name] = [entry for entry in message.status_list
                              if entry.status in (ACCEPTED, EXECUTING, CANCELING)]
+        task = self.tasks.task
+        if task and task.kind == name:
+            for entry in self.status[name]:
+                if goal_id(entry.goal_info) == task.native_id:
+                    task.native_status = {ACCEPTED: 'accepted', EXECUTING: 'executing',
+                                          CANCELING: 'canceling'}[entry.status]
 
-    def costmap_updated(self, _, metadata):
+    def costmap_updated(self, name, metadata):
         source = metadata.get('source_timestamp', 0) if metadata else 0
-        if self.costmap_updated_ns < source <= time.time_ns():
-            self.costmap_updated_ns = source
+        if self.costmap_updates[name] < source <= time.time_ns():
+            self.costmap_updates[name] = source
 
-    def retained_goal(self, goal, active, failed, authority_ok, bridge_stopped, now):
-        hold = self.hold
-        # AMCL may retain the timestamp of the last scan, so its freshness can
-        # lapse alongside the scan. Independent TF or odometry faults stay hard.
-        scan_only = set(failed) <= {'scan', 'localization'} and all(
-            self.feedback.stamps[key] for key in failed)
-        if 'localization' in failed:
-            reference = hold.scan_stamp if hold else self.feedback.stamps['scan']
-            scan_only = scan_only and abs(self.feedback.stamps['localization'] - reference) <= CLOCK_OFFSET_NS
-        if not (authority_ok and goal and scan_only):
-            self.hold = None
-            return False
-        if not (hold or 'scan' in failed or bridge_stopped and self.last_motion_scan_limited):
-            return False
-        if any(entry.status == CANCELING for entries in active.values() for entry in entries):
-            self.hold = None
-            return False
-        # FollowWaypoints owns its current NavigateToPose child. Require the
-        # same child to avoid treating a competing native pose goal as recovery.
-        children = active[NAVIGATE]
-        child = (goal_id(children[0].goal_info) if active[WAYPOINTS] and len(children) == 1
-                 else None)
-        if hold is None:
-            if self.last_motion_goal != goal_id(goal) or (active[WAYPOINTS] and child is None):
-                return False
-            watched = frozenset(goal_id(entry.goal_info)
-                                for entries in active.values() for entry in entries)
-            self.hold = ScanHold(now, goal_id(goal), watched, self.feedback.stamps['scan'], child)
-            return True
-        if (hold.canceled or goal_id(goal) != hold.goal or child != hold.child
-                or now - hold.started >= SCAN_HOLD_S):
-            self.hold = None
-            return False
-        if failed or bridge_stopped:
-            hold.recovered_at = 0
-        return True
+    def costmap_stamp(self, wall):
+        stamps = []
+        for name, limit in COSTMAPS.items():
+            stamp = self.costmap_updates[name]
+            if (not 0 <= wall - stamp < limit
+                    or not endpoint(self.node, f'/{name}/published_footprint', name, f'/{name}')):
+                return 0
+            stamps.append(stamp)
+        return min(stamps)
 
     def lifecycle_ready(self):
         # Seed from GetState on discovery. Subsequent updates come from native transitions.
@@ -365,93 +308,102 @@ class NavigationVelocity:
         feedback_stop = drive.get('feedback_stop_ns', 0)
         bridge_stopped = bridge_ok and feedback_stop != self.feedback_stop_ns and bool(feedback_stop)
         self.feedback_stop_ns = feedback_stop
-        info, forbidden = self.admission.select(active) if not self.admission.recovering else (None, True)
-        was_holding = self.hold is not None
-        holding = self.retained_goal(info, active, failed, (
-            not invalid and tf_ok and nav_ok and bridge_ok and not stationary and
-            drive.get('scan_resume_allowed') is True and not forbidden
-        ), bridge_stopped, now)
-        invalid.clear()
-        if not holding and (was_holding or bridge_stopped):
-            problems.append('LiDAR hold ended without a safe continuation')
-        ready = self.admission.recover(holding or not problems, active, wall)
-        if not ready or forbidden:
+        if bridge_stopped:
+            keys = ', '.join(sorted(self.last_feedback_limits)) or 'unknown'
+            problems.append(f'Pi feedback deadline expired: {keys}')
+        task = self.tasks.task
+        info, forbidden = native_goal(task, active)
+        authority = bool(nav_ok and bridge_ok and not stationary and not forbidden)
+        feedback_ok = not (failed or invalid or not tf_ok or bridge_stopped)
+        settled = drive.get('stationary_ready') is True and drive.get('stop_verified') is True
+        scan_only = (tf_ok and not invalid and set(failed) <= {'scan', 'localization'}
+                     and (not bridge_stopped or bool(self.last_feedback_limits)
+                          and self.last_feedback_limits <= {'scan', 'localization'}))
+        if 'localization' in failed:
+            scan_only = scan_only and abs(self.feedback.stamps['localization']
+                                          - self.feedback.stamps['scan']) <= CLOCK_OFFSET_NS
+        auto = scan_only and drive.get('scan_resume_allowed') is True
+        execution = ()
+        if info and all(entry.status != CANCELING for entries in active.values() for entry in entries):
+            components = (active[NAVIGATE], active[FOLLOW_PATH]) if task.kind == WAYPOINTS else (
+                active[FOLLOW_PATH],)
+            if all(len(entries) == 1 and entries[0].status == EXECUTING for entries in components):
+                execution = tuple(goal_id(entries[0].goal_info) for entries in components)
+        if not authority:
+            self.tasks.block(', '.join(problems) or 'Navigation authority lost')
             self.cancel(active, now)
-        goal = stamp_ns(info.stamp) if ready and not forbidden and info else None
-        resume_after = 0
-        if holding:
-            hold = self.hold
-            scan = self.feedback.stamps['scan']
-            scan_tf = not failed and scan > hold.scan_stamp and self.buffer.can_transform(
-                'odom', 'laser_frame', self.time(nanoseconds=scan))
-            if scan_tf and drive.get('stationary_ready') is True:
-                if not hold.recovered_at:
-                    hold.recovered_at = wall
-                if (self.costmap_updated_ns > hold.recovered_at
-                        and endpoint(self.node, COSTMAP_FOOTPRINT, 'local_costmap', '/local_costmap')
-                        and sum(entry.status == EXECUTING for entry in active[FOLLOW_PATH]) == 1):
-                    resume_after = self.costmap_updated_ns
-            else:
-                hold.recovered_at = 0
-            if not resume_after:
-                goal = None
+        elif not feedback_ok:
+            self.tasks.pause(', '.join(problems), now, allow_auto=auto, execution=execution)
+        invalid.clear()
+
+        costmap = self.costmap_stamp(wall) if task and task.phase != 'running' else 0
+        scan_tf = feedback_ok and self.buffer.can_transform(
+            'odom', 'laser_frame', self.time(nanoseconds=self.feedback.stamps['scan']))
+        resume_after = self.tasks.update(
+            now, wall, safe=authority and scan_tf, automatic=auto, settled=settled,
+            costmap=costmap, active=active, scan=self.feedback.stamps['scan'], execution=execution)
 
         sample = self.reader.read()
         sent = False
-        if self.epoch and goal is not None and sample and sample.gid == controller:
+        if (self.epoch and authority and feedback_ok and info and task is self.tasks.task
+                and task and task.phase != 'blocked' and sample and sample.gid == controller
+                and (task.phase == 'running' or resume_after)):
             try:
                 stamp = DDSStamp.read(sample.info, time.time_ns())
                 wheel_targets(sample.components)
             except (AuthorityError, ValueError):
                 pass
             else:
-                if (stamp.source > max(goal, self.admission.cutoff, self.last_controller_stamp, resume_after)
-                        and (not holding or any(sample.components))):
+                if (stamp.source > max(stamp_ns(info.stamp), self.last_controller_stamp, resume_after)
+                        and (not resume_after or any(sample.components))):
                     self.last_controller_stamp = stamp.source
                     deadline = self.feedback.valid_until()
                     if any(sample.components):
-                        self.last_motion_goal = goal_id(info)
-                        self.last_motion_scan_limited = deadline == self.feedback.deadline('scan')
+                        self.last_feedback_limits = frozenset(
+                            key for key in self.feedback.stamps if self.feedback.deadline(key) == deadline)
                     self.send(sample.components, stamp.source, deadline)
                     sent = True
-                    self.hold = None
-                    holding = False
-        if self.epoch and not sent and (holding or goal is None or not self.last_motion
+                    task.phase = 'running'
+                    task.reason = ''
+        holding = task is not None and task.phase != 'running'
+        if self.epoch and not sent and (holding or not (info and authority and feedback_ok)
+                                       or not self.last_motion
                                        or wall - self.last_motion >= DEADMAN_NS - CLOCK_OFFSET_NS):
             if self.last_motion or wall - self.last_publish >= 50_000_000:
                 stamp = time.time_ns()
                 self.send(ZERO_TWIST, stamp, stamp)
-        # During a normal controller stop (direction change or terminal zero),
-        # retain command transport but wait for measured STOP before idle readiness.
-        ready = ready and not forbidden and not holding and (
-            bool(goal) or drive.get('stationary_ready') is True)
+        idle = not any(active.values()) and self.tasks.task is None and settled
+        self.tasks.admit = authority and feedback_ok and idle
+        ready = authority and feedback_ok and not holding and (bool(info) or idle)
         if holding:
-            reason = 'LiDAR hold; waiting for a fresh scan, costmap update and verified STOP'
-            if problems:
-                reason += ' — ' + ', '.join(problems)
+            reason = task.reason
+            if self.tasks.resume_ready:
+                reason = f'{reason}. Verified STOP. Confirm Resume to continue.'
         else:
             reason = ('Navigation ready' if ready else
                       ', '.join(problems) or 'Waiting for measured STOP and native actions to retire')
         changed_reason = reason != self.last_reason
-        if changed_reason and (ready or reason.split(' age_ms=')[0] !=
-                                           (self.last_reason or '').split(' age_ms=')[0]):
-            print(reason, flush=True)
-        self.last_reason = reason
+        phase = task.phase if holding else None
         safe_drive = drive if bridge_live else {}
         fault = safe_drive.get('fault_latched', False)
-        if now - self.last_status_publish < .10 and self.last_readiness == (ready, fault):
+        readiness = (ready, fault, phase, self.tasks.resume_ready)
+        if changed_reason and (readiness != self.last_readiness or reason.split(' age_ms=')[0] !=
+                               (self.last_reason or '').split(' age_ms=')[0]):
+            print(reason, flush=True)
+        self.last_reason = reason
+        if now - self.last_status_publish < .10 and self.last_readiness == readiness:
             return
         self.last_status_publish = now
-        self.last_readiness = (ready, fault)
+        self.last_readiness = readiness
         self.readiness.publish(self.string_message(data=json.dumps(dict(
             ready=ready,
             fault=fault,
             reason=reason, web_control=self.web_only,
-            drive=safe_drive, sent_monotonic_ns=time.monotonic_ns(),
+            drive=safe_drive, task=self.tasks.report(), sent_monotonic_ns=time.monotonic_ns(),
         ))))
 
 
-def run(library, tolerance, web_only, stationary_only):
+def run(library, tolerance, web_only, stationary_only, rviz_owner):
     import rclpy
     from rclpy.executors import ExternalShutdownException
     from rclpy.utilities import get_rmw_implementation_identifier
@@ -464,7 +416,7 @@ def run(library, tolerance, web_only, stationary_only):
     executor = metadata_executor()
     try:
         NavigationVelocity(node, reader, executor, library, tolerance, web_only=web_only,
-                           stationary_only=stationary_only)
+                           stationary_only=stationary_only, rviz_owner=rviz_owner)
         executor.add_node(node)
         executor.spin()
     except (KeyboardInterrupt, ExternalShutdownException):
@@ -482,5 +434,6 @@ if __name__ == '__main__':
     parser.add_argument('--amcl-tolerance', type=float, required=True)
     parser.add_argument('--web-control', action='store_true')
     parser.add_argument('--stationary-only', action='store_true')
+    parser.add_argument('--rviz-owner', action='store_true')
     args = parser.parse_args()
-    run(args.library, args.amcl_tolerance, args.web_control, args.stationary_only)
+    run(args.library, args.amcl_tolerance, args.web_control, args.stationary_only, args.rviz_owner)

@@ -101,11 +101,11 @@ def is_web_goal(goal_id):
     return bytes(goal_id.uuid).startswith(b'PBL4')
 
 
-def web_goal_owned(goal_id):
-    """Check a same-host task lease which the kernel removes on owner exit."""
+def web_goal_lease(goal_id):
+    """Read a same-host lease which the kernel releases on owner exit."""
     token = bytes(goal_id.uuid)
     if len(token) != 16 or not is_web_goal(goal_id):
-        return False
+        return b''
     path = Path('/tmp') / f'my-amr-bringup-{os.getuid()}' / f'web-{token.hex()}'
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -113,13 +113,18 @@ def web_goal_owned(goal_id):
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                stamp = os.pread(fd, 8, 0)
-                return len(stamp) == 8 and time.monotonic_ns() < int.from_bytes(stamp, 'big')
-            return False
+                lease = os.pread(fd, 16, 0)
+                if len(lease) >= 8 and time.monotonic_ns() < int.from_bytes(lease[:8], 'big'):
+                    return lease
+            return b''
         finally:
             os.close(fd)
     except OSError:
-        return False
+        return b''
+
+
+def web_goal_owned(goal_id):
+    return bool(web_goal_lease(goal_id))
 
 
 def valid_pose(position, rotation):
@@ -151,8 +156,14 @@ class FeedbackWindow:
             self.stamps[key] = ns
 
     def scan(self, msg):
-        valid = msg.header.frame_id == 'laser_frame' and any(
-            math.isfinite(r) and msg.range_min <= r <= msg.range_max for r in msg.ranges)
+        valid = (msg.header.frame_id == 'laser_frame'
+                 and all(math.isfinite(value) for value in (
+                     msg.range_min, msg.range_max, msg.angle_min, msg.angle_max, msg.angle_increment))
+                 and 0. <= msg.range_min < msg.range_max and msg.range_max >= .1
+                 and 0. < msg.angle_increment and msg.angle_min < msg.angle_max
+                 and len(msg.ranges) > 1
+                 and any(math.isfinite(r) and r > 0. and msg.range_min <= r <= msg.range_max
+                         for r in msg.ranges))
         self.record('scan', msg.header, valid=valid)
 
     def odom(self, msg):

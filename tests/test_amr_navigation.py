@@ -3,7 +3,9 @@ import unittest
 
 from amr_ground_protocol import CommandStamp, DEADMAN_NS, NS
 from amr_navigation_bridge import NavigationBridge
-from amr_navigation_link import VelocitySample, ZERO_TWIST
+from amr_navigation_link import FeedbackWindow, VelocitySample, ZERO_TWIST
+from types import SimpleNamespace
+from unittest.mock import patch
 from amr_ros2_bridge_v3 import State, Uart
 from test_amr_ros2_bridge_v3 import Clock
 from test_amr_uart_startup import Firmware33
@@ -50,7 +52,7 @@ class NavigationTest(unittest.TestCase):
         self.assertFalse(self.uart.running)
         self.assertNotEqual(self.bridge.state, State.FAULT_LATCHED)
 
-    def test_recovery_requires_neutral_and_rejects_old_epoch(self):
+    def test_feedback_timeout_requires_neutral_and_link_timeout_rekeys(self):
         self.send(ZERO_TWIST)
         self.send(self.drive, remaining=.09)
         self.assertTrue(self.uart.running)
@@ -58,7 +60,11 @@ class NavigationTest(unittest.TestCase):
         self.advance(.12)
         self.bridge.tick()
         self.assertFalse(self.uart.running)
-        self.assertNotEqual(old, self.bridge.epoch)
+        self.assertEqual(old, self.bridge.epoch)
+        self.assertTrue(self.bridge.status()['feedback_stop_ns'])
+        self.assertTrue(self.bridge.status()['command_link_live'])
+        self.send(self.drive)
+        self.assertFalse(self.uart.running)
         for _ in range(70):
             self.advance(.06)
             self.bridge.tick()
@@ -70,7 +76,7 @@ class NavigationTest(unittest.TestCase):
         self.send(self.drive)
         self.assertTrue(self.uart.running)
 
-    def test_scan_deadline_preserves_live_link_only_while_estop_is_monitored(self):
+    def test_estop_fault_latches_during_feedback_pause(self):
         class Contact:
             good = True
 
@@ -109,6 +115,25 @@ class NavigationTest(unittest.TestCase):
         self.send(ZERO_TWIST)
         self.send(self.drive)
         self.assertFalse(self.uart.running)
+
+
+class ScanValidationTest(unittest.TestCase):
+    def test_fresh_headers_do_not_make_invalid_lidar_samples_usable(self):
+        stamp = SimpleNamespace(sec=100, nanosec=0)
+        scan = SimpleNamespace(header=SimpleNamespace(frame_id='laser_frame', stamp=stamp),
+                               angle_min=-1., angle_max=1., angle_increment=1.,
+                               range_min=.15, range_max=12., ranges=[1., float('inf'), 2.])
+        window = FeedbackWindow(.5)
+        with patch('time.time_ns', return_value=100 * NS):
+            window.scan(scan)
+            self.assertNotIn('scan', window.failures(100 * NS))
+            scan.range_min, scan.range_max = 0., 5.40200557997217e-42
+            scan.ranges = [0., 1.e-42, 2.e-42]
+            window.scan(scan)
+            self.assertIn('scan', window.failures(100 * NS))
+            scan.range_max, scan.ranges = 12., [float('inf'), float('nan'), 0.]
+            window.scan(scan)
+            self.assertIn('scan', window.failures(100 * NS))
 
 
 if __name__ == '__main__':
