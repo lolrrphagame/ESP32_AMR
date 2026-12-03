@@ -113,7 +113,7 @@ def web_goal_lease(goal_id):
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                lease = os.pread(fd, 16, 0)
+                lease = os.pread(fd, 24, 0)
                 if len(lease) >= 8 and time.monotonic_ns() < int.from_bytes(lease[:8], 'big'):
                     return lease
             return b''

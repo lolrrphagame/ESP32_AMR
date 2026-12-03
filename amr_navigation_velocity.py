@@ -125,7 +125,8 @@ class NavigationFeedback(FeedbackWindow):
 def native_goal(task, active):
     """Only the dispatched root and the stock follower's pose child can drive."""
     roots = {key: entries for key, entries in active.items() if entries and key != FOLLOW_PATH}
-    if task and task.kind == WAYPOINTS:
+    child = None
+    if task and task.native_kind == WAYPOINTS:
         children = roots.pop(NAVIGATE, ())
         if len(children) > 1:
             return None, True
@@ -134,15 +135,18 @@ def native_goal(task, active):
             parents = roots.get(WAYPOINTS, ())
             if len(parents) == 1 and goal_id(parents[0].goal_info) == task.native_id:
                 task.child_id = child_id
+                child = children[0]
             elif child_id != task.child_id:
                 return None, True
     if not roots:
         return None, bool(active[FOLLOW_PATH]) and task is None
-    if task is None or set(roots) != {task.kind} or len(roots[task.kind]) != 1:
+    if task is None or set(roots) != {task.native_kind} or len(roots[task.native_kind]) != 1:
         return None, True
-    entry = roots[task.kind][0]
+    entry = roots[task.native_kind][0]
     if goal_id(entry.goal_info) != task.native_id:
         return None, True
+    if task.native_kind == WAYPOINTS:
+        return (child.goal_info if child and child.status == entry.status == EXECUTING else None), False
     return (entry.goal_info if entry.status == EXECUTING else None), False
 
 
@@ -247,7 +251,7 @@ class NavigationVelocity:
         self.status[name] = [entry for entry in message.status_list
                              if entry.status in (ACCEPTED, EXECUTING, CANCELING)]
         task = self.tasks.task
-        if task and task.kind == name:
+        if task and task.native_kind == name and task.handle is not None:
             for entry in self.status[name]:
                 if goal_id(entry.goal_info) == task.native_id:
                     task.native_status = {ACCEPTED: 'accepted', EXECUTING: 'executing',
@@ -255,9 +259,10 @@ class NavigationVelocity:
 
     def clear_finished_paths(self):
         task = self.tasks.task
-        if task is self.path_task:
+        key = (task.started_ns, task.dispatch_ns) if task and task.phase == 'running' else None
+        if key == self.path_task:
             return
-        self.path_task = task
+        self.path_task = key
         self.global_path = None
         empty = self.path_type()
         empty.header.frame_id = 'map'
@@ -374,9 +379,10 @@ class NavigationVelocity:
         bridge_age = wall - drive.get('status_stamp_ns', 0)
         bridge_live = bridge_writer is not None and -CLOCK_OFFSET_NS <= bridge_age < DEADMAN_NS
         controller = self.reader.local_writer('controller_server')
-        changed = ((bridge_live and self.last_bridge_epoch is not None and self.last_bridge_epoch != epoch)
-                   or (self.bridge_writer is not None and self.bridge_writer != bridge_writer)
-                   or (self.controller is not None and self.controller != controller))
+        epoch_changed = bridge_live and self.last_bridge_epoch is not None and self.last_bridge_epoch != epoch
+        endpoint_changed = ((self.bridge_writer is not None and self.bridge_writer != bridge_writer)
+                            or (self.controller is not None and self.controller != controller))
+        changed = epoch_changed or endpoint_changed
         self.epoch = epoch if bridge_live else None
         if bridge_live:
             self.last_bridge_epoch = epoch
@@ -417,58 +423,65 @@ class NavigationVelocity:
                 self.command_link_down_at = now
         link_lost = (self.command_link_down_at is not None
                      and now - self.command_link_down_at >= 2 * DEADMAN_NS / NS)
-        ownership_lost = (not nav_ok or changed or stationary or forbidden
-                          or bridge_writer is None or bridge_age >= 2 * DEADMAN_NS or link_lost
-                          or drive.get('fault_latched') is True)
-        if changed and drive.get('last_revoke_reason'):
-            problems.append(drive['last_revoke_reason'])
+        revoke = drive.get('last_revoke_reason')
+        command_expired = epoch_changed and revoke == 'NAVIGATION_COMMAND_EXPIRED'
+        safety_event = (not nav_ok or stationary or forbidden or bridge_writer is None
+                        or bridge_age >= 2 * DEADMAN_NS or link_lost
+                        or endpoint_changed or (epoch_changed and not command_expired)
+                        or drive.get('fault_latched') is True or drive.get('firmware_fault') is True
+                        or drive.get('uart_link_ready') is False
+                        or drive.get('encoder_continuity_valid') is False)
+        if changed and revoke:
+            problems.append(revoke)
+        if drive.get('fault_latched') is True:
+            problems.append(drive.get('fault_reason') or 'Motor Bridge fault latched')
+        costmap = self.costmap_stamp(wall)
+        if not costmap:
+            problems.append('Costmap updates unavailable')
         feedback_ok = not (failed or invalid or not tf_ok or bridge_stopped)
-        settled = drive.get('stationary_ready') is True and drive.get('stop_verified') is True
-        auto = bridge_live and drive.get('scan_resume_allowed') is True and not invalid
-        # Only a diagnosed sensor interruption can initiate automatic recovery.
-        auto_pause = auto and (not feedback_ok)
-        execution = ()
-        if info and all(entry.status != CANCELING for entries in active.values() for entry in entries):
-            components = (active[NAVIGATE], active[FOLLOW_PATH]) if task.kind == WAYPOINTS else (
-                active[FOLLOW_PATH],)
-            if all(len(entries) == 1 and entries[0].status == EXECUTING for entries in components):
-                execution = tuple(goal_id(entries[0].goal_info) for entries in components)
-        if ownership_lost:
-            self.tasks.block(', '.join(problems) or 'Navigation authority lost')
+        auto = (bridge_live and drive.get('scan_resume_allowed') is True
+                and not invalid and not safety_event)
+        command_gap = (task is not None and task.phase == 'running' and info is not None
+                       and self.last_controller_stamp > max(task.dispatch_ns, stamp_ns(info.stamp))
+                       and wall - self.last_controller_stamp >= DEADMAN_NS)
+        if command_gap:
+            problems.append('Nav2 controller command expired')
+        if safety_event:
+            self.tasks.pause(', '.join(problems) or 'Navigation authority lost',
+                             allow_auto=False, safety=True)
+        elif not (authority and feedback_ok and costmap) or command_gap:
+            self.tasks.pause(', '.join(problems), allow_auto=auto)
+        if forbidden or (task and task.phase != 'running' and task.handle is None
+                         and task.native_status in ('unavailable', 'rejected')):
             self.cancel(active, now)
-        elif not (authority and feedback_ok):
-            # A post-STOP readiness flap on the same live link is not revocation.
-            self.tasks.pause(', '.join(problems), now,
-                             allow_auto=(auto_pause or bool(task and task.auto and auto)),
-                             execution=execution)
         invalid.clear()
 
-        costmap = self.costmap_stamp(wall) if task and task.phase != 'running' else 0
+        settled = drive.get('stationary_ready') is True and drive.get('stop_verified') is True
+        if task and task.phase != 'running':
+            settled = settled and drive.get('status_stamp_ns', 0) > task.stopped_after + CLOCK_OFFSET_NS
         scan_tf = feedback_ok and self.buffer.can_transform(
             'odom', 'laser_frame', self.time(nanoseconds=self.feedback.stamps['scan']))
-        resume_after = self.tasks.update(
-            now, wall, safe=authority and scan_tf, automatic=auto, settled=settled,
-            costmap=costmap, active=active, scan=self.feedback.stamps['scan'], execution=execution)
+        self.tasks.update(now, wall, safe=authority and scan_tf and bool(costmap), automatic=auto,
+                          settled=settled, costmap=costmap, active=active,
+                          scan=self.feedback.stamps['scan'])
 
         path_ok = True
-        if task is not None and (resume_after or task.validate_restart_path):
+        if task is not None and task.validate_restart_path:
             path_ok = self.automatic_path_valid(task, now) if authority and feedback_ok else None
-            if path_ok is False or (task.validate_restart_path and now - task.sent_at >= 3.):
-                self.tasks.pause('Automatic recovery could not confirm a safe path', now,
-                                 allow_auto=False, execution=())
+            if path_ok is False or now - task.sent_at >= 3.:
+                self.tasks.pause('Path unavailable during recovery', allow_auto=False)
         sample = self.reader.read()
         sent = False
         if (self.epoch and authority and feedback_ok and info and task is self.tasks.task
-                and task and task.accepted and path_ok and task.phase != 'blocked' and sample and sample.gid == controller
-                and (task.phase == 'running' or resume_after)):
+                and task and task.handle is not None and path_ok and task.phase == 'running'
+                and sample and sample.gid == controller):
             try:
                 stamp = DDSStamp.read(sample.info, time.time_ns())
                 wheel_targets(sample.components)
             except (AuthorityError, ValueError):
                 pass
             else:
-                if (stamp.source > max(stamp_ns(info.stamp), self.last_controller_stamp, resume_after)
-                        and (not resume_after or any(sample.components))):
+                if stamp.source > max(stamp_ns(info.stamp), task.dispatch_ns, self.last_controller_stamp):
                     self.last_controller_stamp = stamp.source
                     deadline = self.feedback.valid_until()
                     if any(sample.components):
@@ -476,9 +489,13 @@ class NavigationVelocity:
                             key for key in self.feedback.stamps if self.feedback.deadline(key) == deadline)
                     self.send(sample.components, stamp.source, deadline)
                     sent = True
-                    task.phase = 'running'
                     task.validate_restart_path = False
-                    task.reason = ''
+                    if any(sample.components):
+                        task.motion_since = task.motion_since or now
+                        if now - task.motion_since >= 2.:
+                            task.retry_used = False
+                    else:
+                        task.motion_since = 0.
         holding = task is not None and task.phase != 'running'
         if self.epoch and not sent and (holding or not (info and authority and feedback_ok)
                                        or not self.last_motion
@@ -487,12 +504,15 @@ class NavigationVelocity:
                 stamp = time.time_ns()
                 self.send(ZERO_TWIST, stamp, stamp)
         self.clear_finished_paths()
-        idle = not any(active.values()) and self.tasks.task is None and settled
-        self.tasks.admit = authority and feedback_ok and idle
-        ready = authority and feedback_ok and not holding and (bool(info) or idle)
+        idle = (not any(active.values()) and self.tasks.task is None and settled
+                and drive.get('status_stamp_ns', 0) > self.tasks.finished_ns + CLOCK_OFFSET_NS)
+        self.tasks.admit = authority and feedback_ok and bool(costmap) and idle
+        ready = authority and feedback_ok and bool(costmap) and not holding and (bool(info) or idle)
         if holding:
             reason = task.reason
-            if self.tasks.resume_ready:
+            if task.auto:
+                reason = f'{reason}. Waiting for recovery.'
+            elif self.tasks.resume_ready:
                 reason = f'{reason}. Verified STOP. Confirm Resume to continue.'
         else:
             reason = ('Navigation ready' if ready else

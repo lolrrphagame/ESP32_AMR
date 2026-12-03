@@ -100,6 +100,7 @@ class NavigationBridge(ContinuousBridge):
         self.auto_resume = auto_resume
         self.feedback_stop_ns = 0
         self.last_revoke_reason = None
+        self.last_revoke_ns = 0
         self.feedback_neutral_required = False
         self.epoch = secrets.token_hex(16)
         self.writer = None
@@ -113,6 +114,7 @@ class NavigationBridge(ContinuousBridge):
 
     def revoke(self, reason):
         self.last_revoke_reason = reason
+        self.last_revoke_ns = self.wall_ns()
         self.report(reason)
         self.epoch = secrets.token_hex(16)
         self.link_until = self.motion_until = None
@@ -222,7 +224,7 @@ class NavigationBridge(ContinuousBridge):
             bridge_mode='stationary' if self.stationary_only else 'navigation',
             command_link_live=linked,
             feedback_stop_ns=self.feedback_stop_ns,
-            last_revoke_reason=self.last_revoke_reason,
+            last_revoke_reason=self.last_revoke_reason, last_revoke_ns=self.last_revoke_ns,
             uart_query_ms=self.uart_query_ms, joint_gap_ms=self.joint_gap_ms,
             scan_resume_allowed=self.auto_resume and self.estop is not None and self.state != State.FAULT_LATCHED,
             authority_state=('INHIBITED' if self.state == State.FAULT_LATCHED else
