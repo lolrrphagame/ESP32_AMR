@@ -369,6 +369,8 @@ class NavigationVelocity:
         active = {name: self.status.get(name, []) for name in ACTIONS}
         task = self.tasks.task
         info, forbidden = native_goal(task, active)
+        following = [entry.goal_info for entry in active[FOLLOW_PATH] if entry.status == EXECUTING]
+        follow = following[0] if len(following) == 1 else None
         stationary = self.stationary_only or drive.get('stationary_only')
         nav_ok = self.lifecycle_ready() and controller is not None
         failed = self.feedback.failures(wall)
@@ -410,8 +412,8 @@ class NavigationVelocity:
                     self.last_controller_stamp = stamp.source
                     command = sample.components, stamp.source
 
-        command_gap = (task is not None and task.handle is not None and info is not None
-                       and self.last_controller_stamp > max(task.dispatch_ns, stamp_ns(info.stamp))
+        command_gap = (task is not None and task.handle is not None and info is not None and follow is not None
+                       and self.last_controller_stamp > max(task.dispatch_ns, stamp_ns(follow.stamp))
                        and wall - self.last_controller_stamp >= DEADMAN_NS)
         if command_gap:
             problems.append('Nav2 controller command expired')
@@ -436,9 +438,10 @@ class NavigationVelocity:
                           settled=settled, local_costmap=self.costmap_updates['local_costmap'], active=active)
 
         holding = task is not None and task.phase != 'running'
-        allowed = (healthy and not safety_event and not command_expired and info and task is self.tasks.task
+        allowed = (healthy and not safety_event and not command_expired and info and follow and task is self.tasks.task
                    and task and task.handle is not None and not holding)
-        if allowed and command and command[1] > max(stamp_ns(info.stamp), task.dispatch_ns, task.command_after_ns):
+        if (allowed and command and
+                command[1] > max(stamp_ns(info.stamp), stamp_ns(follow.stamp), task.dispatch_ns, task.command_after_ns)):
             self.send(*command)
         elif not allowed or not self.last_motion:
             # A zero is local safety output. Moving samples always keep the controller's DDS stamp.
