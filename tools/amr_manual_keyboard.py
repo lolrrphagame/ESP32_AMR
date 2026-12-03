@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Desktop W/A/S/D hold source for exclusive Manual mode."""
 import argparse
+import json
 from pathlib import Path
-import secrets
 import sys
+import time
 import tkinter as tk
 
 import rclpy
 from geometry_msgs.msg import TwistStamped
+from rclpy.qos import qos_profile_action_status_default
+from std_msgs.msg import String
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from amr_ground_protocol import command_qos
@@ -24,22 +27,48 @@ def main():
     root = tk.Tk()
     root.title('AMR keyboard hold-to-drive')
     tk.Label(root, text='Hold W/A/S/D. Release or press Space to STOP.', padx=20, pady=22).pack()
+    label = tk.StringVar(value='Waiting for verified STOP')
+    tk.Label(root, textvariable=label, pady=8).pack()
+    state = {}
+    blocked = set()
+    unblock_timers = {}
+
+    def receive(message):
+        try:
+            report = json.loads(message.data)
+        except ValueError:
+            return
+        if isinstance(report, dict):
+            state.clear()
+            state.update(report)
+
+    node.create_subscription(String, '/amr/navigation_state', receive, qos_profile_action_status_default)
+
+    def fresh():
+        return 0 <= time.monotonic_ns() - state.get('sent_monotonic_ns', 0) < 400_000_000
+
+    def ready():
+        return fresh() and state.get('manual_ready') is True and not state.get('manual_web')
     directions = dict(w=(args.speed, 0.), s=(-args.speed, 0.), a=(0., .25), d=(0., -.25))
     held = None
-    token = ''
+    press = 0
     release_timer = None
     repeat_timer = None
 
     def publish(phase):
+        if not rclpy.ok():
+            return
         msg = TwistStamped()
         msg.header.stamp = node.get_clock().now().to_msg()
-        msg.header.frame_id = f'{phase}/{token}'
+        msg.header.frame_id = f'manual/{press}'
         if held is not None and phase != 'stop':
             msg.twist.linear.x, msg.twist.angular.z = directions[held]
         pub.publish(msg)
 
-    def halt(_=None):
+    def halt(event=None, *, inhibit=False):
         nonlocal held, release_timer
+        if held is not None and (inhibit or event is not None):
+            blocked.add(held)
         if release_timer is not None:
             root.after_cancel(release_timer)
             release_timer = None
@@ -48,23 +77,37 @@ def main():
             publish('stop')
 
     def edge(event):
-        nonlocal held, token, release_timer
+        nonlocal held, press, release_timer
         key = event.keysym.lower()
+        pending = unblock_timers.pop(key, None)
+        if pending is not None:
+            root.after_cancel(pending)
         if key in ('escape', 'space'):
-            halt()
-        elif key in directions:
+            halt(inhibit=True)
+        elif key in directions and key not in blocked:
             if key == held and release_timer is not None:
                 root.after_cancel(release_timer)
                 release_timer = None
             elif held is None:
-                held, token = key, secrets.token_hex(16)
-                publish('start')
+                if ready():
+                    held, press = key, time.time_ns()
+                    publish('start')
+                else:
+                    blocked.add(key)
             elif key != held:
-                halt()
+                blocked.add(key)
+                halt(inhibit=True)
 
     def release(event):
         nonlocal release_timer
-        if held is not None and event.keysym.lower() == held and release_timer is None:
+        key = event.keysym.lower()
+        if key in blocked:
+            def unblock():
+                unblock_timers.pop(key, None)
+                blocked.discard(key)
+            if key not in unblock_timers:
+                unblock_timers[key] = root.after(30, unblock)
+        if held is not None and key == held and release_timer is None:
             release_timer = root.after(30, halt)
 
     def keepalive():
@@ -72,8 +115,13 @@ def main():
         if not rclpy.ok():
             root.destroy()
             return
+        rclpy.spin_once(node, timeout_sec=0.)
         if held is not None:
-            publish('hold')
+            if not fresh() or state.get('fault'):
+                halt(inhibit=True)
+            else:
+                publish('hold')
+        label.set('Hold active' if held else 'Ready' if ready() else 'Waiting for verified STOP')
         repeat_timer = root.after(65, keepalive)
 
     def close():

@@ -1,5 +1,14 @@
 # ESP32 AMR firmware and ROS 2 bridge
 
+## Manual Mapping and Teleop
+
+The Laptop chooses one local source, Keyboard or Dashboard. It forwards
+each original `TwistStamped` through `/amr/manual_cmd_vel`. The Pi checks
+the approved writer, command age and local LiDAR sweep before driving the
+shared V3.3 UART path. A release or fault retires the current press.
+Verified stationary STOP and a new press allow the next move.
+[Manual bringup and acceptance](https://github.com/lolrrphagame/RobotAMR_WebDashboard/blob/main/MASTER_ACCEPTANCE.md)
+
 ## PBL4 Humble navigation deployment
 
 The Pi runs `amr_navigation_bridge.py` and the LiDAR. On the Laptop,
