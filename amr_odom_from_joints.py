@@ -9,7 +9,7 @@ import time
 
 import rclpy
 
-from amr_ground_protocol import NS, metadata_executor
+from amr_ground_protocol import NS, joint_state_qos, metadata_executor
 
 from rclpy.node import Node
 from rclpy.executors import ExternalShutdownException
@@ -43,7 +43,7 @@ class WheelOdom(Node):
             self, JointState,
             '/joint_states',
             self.callback,
-            10
+            joint_state_qos()
         )
 
         self.get_logger().info(

@@ -16,6 +16,10 @@ SOURCE_TOPICS = {
 
 NS = 1_000_000_000
 DEADMAN_NS = round(DEADMAN_S * NS)
+# Observed remote encoder/DDS delivery has reached 3.034 s. This bound is for
+# admitting a new task or resuming after a hold; an already verified, executing
+# session relies on the Pi/ESP32 local watchdogs during telemetry gaps.
+BRIDGE_STATUS_MAX_AGE_NS = 3_500_000_000
 CLOCK_OFFSET_NS = 20_000_000
 CLOCK_PROOF_S = 1.0
 DISCOVERY_S = 0.25
@@ -145,9 +149,21 @@ def command_qos():
 
 
 def status_qos(*, publisher=False):
-    # Keep the live QoS policies. A reliable writer is compatible with the
-    # best-effort reader, but that match does not guarantee delivery.
-    return 10 if publisher else command_qos()
+    from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+
+    # Fault and session state is a latest-value stream, not a velocity command.
+    # Keep it reliably delivered without expiring it at the command deadman.
+    return QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                      durability=DurabilityPolicy.VOLATILE)
+
+
+def joint_state_qos():
+    from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+
+    # Encoder positions are cumulative. A fresh sample incorporates skipped
+    # counts, so prefer the newest sample and do not replay a stale backlog.
+    return QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT,
+                      durability=DurabilityPolicy.VOLATILE)
 
 
 def telemetry_qos():

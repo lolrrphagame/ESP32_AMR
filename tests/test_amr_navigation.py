@@ -5,6 +5,7 @@ from amr_ground_protocol import DEADMAN_NS, NS
 from amr_navigation_bridge import NavigationBridge
 from amr_navigation_link import COMMAND_FRAME, FeedbackWindow, VelocitySample, ZERO_TWIST
 from amr_navigation_task import NavigationTasks, Task
+from amr_navigation_velocity import running_session_continuity
 from types import SimpleNamespace
 from unittest.mock import patch
 from amr_ros2_bridge_v3 import State, Uart
@@ -148,6 +149,35 @@ class NavigationTest(unittest.TestCase):
         self.assertEqual(State.FAULT_LATCHED, self.bridge.state)
         self.send(self.drive)
         self.assertFalse(self.uart.running)
+
+
+class SessionContinuityTest(unittest.TestCase):
+    def setUp(self):
+        self.task = SimpleNamespace(phase='running', handle=object(), native_status='executing')
+        self.session = ('base_link/' + 'a' * 32, '0123abcd')
+        self.drive = dict(command_frame=self.session[0], boot_id=self.session[1],
+                          navigation_authorized=True)
+
+    def test_running_native_goal_keeps_pinned_session_during_status_gap(self):
+        self.assertTrue(running_session_continuity(self.task, self.session, self.drive,
+                                                   b'bridge', b'bridge'))
+
+    def test_status_gap_never_bypasses_session_or_task_safety_boundaries(self):
+        self.assertFalse(running_session_continuity(self.task, self.session, self.drive,
+                                                    b'old', b'new'))
+        self.assertFalse(running_session_continuity(self.task, ('other', '0123abcd'), self.drive,
+                                                    b'bridge', b'bridge'))
+        self.drive['navigation_authorized'] = False
+        self.assertFalse(running_session_continuity(self.task, self.session, self.drive,
+                                                    b'bridge', b'bridge'))
+        self.drive['navigation_authorized'] = True
+        self.task.phase = 'paused'
+        self.assertFalse(running_session_continuity(self.task, self.session, self.drive,
+                                                    b'bridge', b'bridge'))
+        self.task.phase = 'running'
+        self.task.native_status = 'aborted'
+        self.assertFalse(running_session_continuity(self.task, self.session, self.drive,
+                                                    b'bridge', b'bridge'))
 
 
 class ScanValidationTest(unittest.TestCase):

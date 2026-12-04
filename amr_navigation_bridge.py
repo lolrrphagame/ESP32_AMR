@@ -5,9 +5,10 @@ import json
 import math
 import secrets
 import signal
+import time
 
 from amr_ground_protocol import (AuthorityError, CLOCK_OFFSET_NS, DDSStamp,
-                                 DEADMAN_NS, NS, STATUS_TOPIC, telemetry_qos)
+                                 DEADMAN_NS, NS, STATUS_TOPIC, joint_state_qos, status_qos)
 from amr_manual_safety import SCAN_MAX_AGE_NS, safe_directions, scan_stamp
 from amr_manual_velocity import MANUAL_NODE, MANUAL_TOPIC, manual_press
 from amr_navigation_link import (ANGULAR_SPEEDS, BRIDGE_NODE, COMMAND_FRAME, LINEAR_SPEEDS, MOTOR_TOPIC, SOURCE_NODE,
@@ -27,6 +28,8 @@ class ContinuousBridge(BridgeV33):
         self.stationary_only = stationary_only
         self.estop = estop
         self.uart_query_ms = self.joint_gap_ms = None
+        self.loop_interval_ms = self.loop_duration_ms = None
+        self.last_loop_started = None
         self.last_joint_ns = 0
 
     def check_session(self):
@@ -215,6 +218,7 @@ class NavigationBridge(ContinuousBridge):
             command_link_live=linked, last_command_ns=self.command_stamp_ns,
             last_revoke_reason=self.last_revoke_reason, last_revoke_ns=self.last_revoke_ns,
             uart_query_ms=self.uart_query_ms, joint_gap_ms=self.joint_gap_ms,
+            loop_interval_ms=self.loop_interval_ms, loop_duration_ms=self.loop_duration_ms,
             uart_velocity_ms=self.uart_velocity_ms, command_dds_ms=self.command_dds_ms,
             command_to_uart_ms=self.command_to_uart_ms,
             automatic_recovery=self.auto_resume,
@@ -385,8 +389,8 @@ def run(port, library, stationary_only, estop_gpio, manual=False, auto_resume=Fa
         estop = EstopContact(estop_gpio) if estop_gpio else None
         topic, source = (MANUAL_TOPIC, MANUAL_NODE) if manual else (MOTOR_TOPIC, SOURCE_NODE)
         reader = VelocityReader(reader_node, TwistStamped, topic, library, stamped=True)
-        joint_pub = node.create_publisher(JointState, '/joint_states', telemetry_qos())
-        status_pub = node.create_publisher(String, STATUS_TOPIC, telemetry_qos())
+        joint_pub = node.create_publisher(JointState, '/joint_states', joint_state_qos())
+        status_pub = node.create_publisher(String, STATUS_TOPIC, status_qos(publisher=True))
         with exclusive_uart(port) as uart:
             def read_command(*, check_writer=True):
                 try:
@@ -423,6 +427,10 @@ def run(port, library, stationary_only, estop_gpio, manual=False, auto_resume=Fa
                                           refresh_command=lambda: read_command(check_writer=False))
 
             def tick():
+                tick_started = time.monotonic()
+                if bridge.last_loop_started is not None:
+                    bridge.loop_interval_ms = (tick_started - bridge.last_loop_started) * 1000
+                bridge.last_loop_started = tick_started
                 read_command()
                 previous = bridge.feedback
                 bridge.tick()
@@ -439,6 +447,7 @@ def run(port, library, stationary_only, estop_gpio, manual=False, auto_resume=Fa
                     msg.velocity = [rpm * 2 * math.pi / 60 for rpm in feedback.measured]
                     joint_pub.publish(msg)
                 status_pub.publish(String(data=json.dumps(bridge.status(), allow_nan=False)))
+                bridge.loop_duration_ms = (time.monotonic() - tick_started) * 1000
 
             try:
                 bridge.start()

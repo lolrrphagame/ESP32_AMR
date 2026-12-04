@@ -7,7 +7,8 @@ import json
 import time
 
 from amr_ground_protocol import (AuthorityError, CLOCK_OFFSET_NS, DDSStamp,
-                                 DEADMAN_NS, NS, STATUS_TOPIC, command_qos, metadata_executor, token_valid)
+                                 BRIDGE_STATUS_MAX_AGE_NS, DEADMAN_NS, NS, STATUS_TOPIC,
+                                 command_qos, metadata_executor, status_qos, token_valid)
 from amr_manual_safety import SCAN_MAX_AGE_NS
 from amr_navigation_link import (BRIDGE_NODE, COMMAND_FRAME, CONTROLLER_TOPIC, MOTOR_TOPIC, NAVIGATION_STATE,
                                  SOURCE_NODE, ZERO_TWIST, VelocityReader, endpoint, usable_scan)
@@ -51,6 +52,17 @@ def native_goal(task, active):
     if task.native_kind == WAYPOINTS:
         return (child.goal_info if child and child.status == entry.status == EXECUTING else None), False
     return (entry.goal_info if entry.status == EXECUTING else None), False
+
+
+def running_session_continuity(task, verified_session, drive, drive_writer, bridge_writer):
+    """Keep an active native task through status loss only on its pinned session."""
+    return bool(
+        task is not None and task.phase == 'running' and task.handle is not None
+        and task.native_status == 'executing' and verified_session is not None
+        and drive_writer == bridge_writer
+        and (drive.get('command_frame'), drive.get('boot_id')) == verified_session
+        and drive.get('navigation_authorized') is True
+    )
 
 
 class NavigationVelocity:
@@ -143,7 +155,7 @@ class NavigationVelocity:
             node.create_subscription(GoalStatusArray, self.action_name(name) + '/_action/status',
                                      lambda msg, action=name: self.actions(action, msg),
                                      qos_profile_action_status_default)
-        executor.subscribe(node, String, STATUS_TOPIC, self.bridge_status, command_qos())
+        executor.subscribe(node, String, STATUS_TOPIC, self.bridge_status, status_qos())
         node.create_timer(.02, self.tick)
 
     @staticmethod
@@ -283,7 +295,7 @@ class NavigationVelocity:
         drive = self.drive if bridge_writer and self.drive_writer == bridge_writer else {}
         bridge_stamp = drive.get('status_stamp_ns', 0)
         bridge_age = wall - bridge_stamp
-        bridge_live = -CLOCK_OFFSET_NS <= bridge_age < DEADMAN_NS
+        bridge_live = -CLOCK_OFFSET_NS <= bridge_age < BRIDGE_STATUS_MAX_AGE_NS
         frame, boot = drive.get('command_frame'), drive.get('boot_id')
         session = ((frame, boot) if bridge_live and isinstance(frame, str)
                    and frame.startswith(COMMAND_FRAME + '/') and token_valid(frame[len(COMMAND_FRAME) + 1:])
@@ -301,14 +313,17 @@ class NavigationVelocity:
         fault = (drive.get('fault_latched') is True or drive.get('firmware_fault') is True
                  or drive.get('encoder_continuity_valid') is False
                  or drive.get('uart_link_ready') is False)
-        bridge_ok = session is not None and drive.get('navigation_authorized') is True
+        task = self.tasks.task
+        active = {name: self.status.get(name, []) for name in ACTIONS}
+        current_session_authorized = session is not None and drive.get('navigation_authorized') is True
+        task_continuity = (not bridge_live and running_session_continuity(
+            task, self.bridge_session, drive, self.drive_writer, bridge_writer))
+        bridge_ok = current_session_authorized or task_continuity
         event = drive.get('last_revoke_ns', 0)
         command_expired = bridge_live and event > self.last_bridge_event
         if bridge_live:
             self.last_bridge_event = event
 
-        active = {name: self.status.get(name, []) for name in ACTIONS}
-        task = self.tasks.task
         info, forbidden = native_goal(task, active)
         following = [entry.goal_info for entry in active[FOLLOW_PATH] if entry.status == EXECUTING]
         follow = following[0] if len(following) == 1 else None
@@ -422,6 +437,8 @@ class NavigationVelocity:
             reason=reason, web_control=self.web_only,
             drive=safe_drive, task=self.tasks.report(), result=self.tasks.last_result,
             path_executing=bool(allowed),
+            bridge_status_age_ms=(bridge_age / 1e6 if bridge_stamp else None),
+            bridge_status_fresh=bridge_live,
             sent_monotonic_ns=time.monotonic_ns(),
         ))))
 

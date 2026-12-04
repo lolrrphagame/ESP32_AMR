@@ -4,7 +4,8 @@ import time
 import unittest
 from unittest.mock import patch
 
-from amr_ground_protocol import CLOCK_PROOF_S, DEADMAN_NS, metadata_executor, status_qos
+from amr_ground_protocol import (CLOCK_PROOF_S, DEADMAN_NS, command_qos, joint_state_qos,
+                                 metadata_executor, status_qos)
 from amr_link_metrics import LinkMetrics, summarize
 from amr_ros2_bridge_v3 import DEADMAN_S, State
 import test_amr_ground_control as ground
@@ -336,6 +337,25 @@ class MetricsTest(unittest.TestCase):
 
 
 class HumbleSchedulingTest(unittest.TestCase):
+    def test_motion_status_and_encoder_qos_are_independent(self):
+        try:
+            from rclpy.qos import ReliabilityPolicy
+        except ImportError as exc:
+            self.skipTest(str(exc))
+        command = command_qos()
+        status_reader, status_writer = status_qos(), status_qos(publisher=True)
+        joints = joint_state_qos()
+        self.assertEqual(command.reliability, ReliabilityPolicy.BEST_EFFORT)
+        self.assertEqual(command.depth, 1)
+        self.assertEqual(command.lifespan.nanoseconds, DEADMAN_NS)
+        for status in (status_reader, status_writer):
+            self.assertEqual(status.reliability, ReliabilityPolicy.RELIABLE)
+            self.assertEqual(status.depth, 1)
+            self.assertEqual(status.lifespan.nanoseconds, 0)
+        self.assertEqual(joints.reliability, ReliabilityPolicy.BEST_EFFORT)
+        self.assertEqual(joints.depth, 1)
+        self.assertEqual(joints.lifespan.nanoseconds, 0)
+
     def test_humble_ready_timer_precedes_status_and_bounded_take_processes_pending(self):
         try:
             import rclpy
