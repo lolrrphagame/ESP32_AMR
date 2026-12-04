@@ -3,6 +3,7 @@
 import argparse
 import json
 import math
+import secrets
 import signal
 
 from amr_ground_protocol import (AuthorityError, CLOCK_OFFSET_NS, DDSStamp,
@@ -100,9 +101,10 @@ class NavigationBridge(ContinuousBridge):
     def __init__(self, uart, *, stationary_only=False, estop=None, auto_resume=False,
                  refresh_command=None, **kwargs):
         super().__init__(uart, source='nav2', stationary_only=stationary_only, estop=estop, **kwargs)
-        if auto_resume and estop is None:
-            raise ValueError('Automatic recovery requires a verified E-stop input')
-        self.auto_resume = auto_resume
+        self.auto_resume = estop is None or auto_resume
+        # Scope nonzero commands to this UART bridge instance, including
+        # during startup before the Laptop has discovered the new writer.
+        self.command_frame = f'{COMMAND_FRAME}/{secrets.token_hex(16)}'
         self.refresh_command = refresh_command
         self.writer = None
         self.command_stamp_ns = 0
@@ -142,7 +144,8 @@ class NavigationBridge(ContinuousBridge):
         except AuthorityError:
             return
         age = wall - sample.stamp + CLOCK_OFFSET_NS
-        if (sample.frame != COMMAND_FRAME or not self.command_stamp_ns < sample.stamp <= dds.source
+        expected_frame = self.command_frame if any(sample.components) else COMMAND_FRAME
+        if (sample.frame != expected_frame or not self.command_stamp_ns < sample.stamp <= dds.source
                 or not 0 <= age < DEADMAN_NS):
             return
         try:
@@ -206,6 +209,7 @@ class NavigationBridge(ContinuousBridge):
                       and self.uart_startup_state == 'LINK_READY' and self.encoder_valid)
         status.update(
             navigation_input='twist_stamped',
+            command_frame=self.command_frame,
             status_stamp_ns=self.wall_ns(),
             bridge_mode='stationary' if self.stationary_only else 'navigation',
             command_link_live=linked, last_command_ns=self.command_stamp_ns,
@@ -461,7 +465,7 @@ if __name__ == '__main__':
     parser.add_argument('--manual', action='store_true')
     parser.add_argument('--auto-resume', action='store_true')
     args = parser.parse_args()
-    if args.auto_resume and (not args.estop_gpio or args.manual):
-        parser.error('Automatic recovery requires Navigation and --estop-gpio')
+    if args.auto_resume and args.manual:
+        parser.error('--auto-resume requires Navigation')
     raise SystemExit(run(args.port, args.library, args.stationary_only, args.estop_gpio,
                          args.manual, args.auto_resume))

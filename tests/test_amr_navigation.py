@@ -31,12 +31,13 @@ class NavigationTest(unittest.TestCase):
     def advance(self, seconds):
         self.clock.seconds += seconds
 
-    def send(self, components, *, gid=b'owner', age=0, frame=COMMAND_FRAME, source=None):
+    def send(self, components, *, gid=b'owner', age=0, frame=None, source=None):
         self.advance(.025)
         now = self.clock.wall()
         self.bridge.receive(VelocitySample(components,
                                            dict(source_timestamp=now, received_timestamp=now),
-                                           gid, now - age if source is None else source, frame))
+                                           gid, now - age if source is None else source,
+                                           frame or (self.bridge.command_frame if any(components) else COMMAND_FRAME)))
         self.bridge.tick()
 
     def test_writer_and_command_age_before_motion(self):
@@ -123,6 +124,28 @@ class NavigationTest(unittest.TestCase):
         self.assertFalse(self.uart.running)
         self.assertEqual(self.bridge.state, State.FAULT_LATCHED)
         self.send(ZERO_TWIST)
+        self.send(self.drive)
+        self.assertFalse(self.uart.running)
+
+    def test_new_bridge_rejects_fresh_motion_addressed_to_old_bridge(self):
+        self.assertFalse(self.bridge.status()['estop_monitored'])
+        self.assertTrue(self.bridge.status()['automatic_recovery'])
+        # The DDS writer and source timestamp are both valid after startup.
+        self.send(self.drive, frame=COMMAND_FRAME + '/' + 'a' * 32)
+        self.send(self.drive, frame=COMMAND_FRAME)
+        self.assertFalse(self.uart.armed)
+        self.assertFalse(self.uart.running)
+        self.send(self.drive)
+        self.assertTrue(self.uart.running)
+
+    def test_firmware_reboot_latches_even_with_the_same_bridge_and_writer(self):
+        self.send(self.drive)
+        self.assertTrue(self.uart.running)
+        self.uart.boot = '112233ff'
+        self.advance(.06)
+        self.bridge.tick()
+        self.assertFalse(self.bridge.status()['encoder_continuity_valid'])
+        self.assertEqual(State.FAULT_LATCHED, self.bridge.state)
         self.send(self.drive)
         self.assertFalse(self.uart.running)
 

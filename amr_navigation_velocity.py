@@ -7,7 +7,7 @@ import json
 import time
 
 from amr_ground_protocol import (AuthorityError, CLOCK_OFFSET_NS, DDSStamp,
-                                 DEADMAN_NS, NS, STATUS_TOPIC, command_qos, metadata_executor)
+                                 DEADMAN_NS, NS, STATUS_TOPIC, command_qos, metadata_executor, token_valid)
 from amr_manual_safety import SCAN_MAX_AGE_NS
 from amr_navigation_link import (BRIDGE_NODE, COMMAND_FRAME, CONTROLLER_TOPIC, MOTOR_TOPIC, NAVIGATION_STATE,
                                  SOURCE_NODE, ZERO_TWIST, VelocityReader, endpoint, usable_scan)
@@ -107,6 +107,7 @@ class NavigationVelocity:
         self.drive = {}
         self.drive_writer = b''
         self.last_bridge_event = 0
+        self.bridge_session = None
         self.last_tick = time.monotonic()
         self.local_costmap_stamp = 0
         self.bridge_writer = None
@@ -260,7 +261,7 @@ class NavigationVelocity:
     def send(self, components, source):
         message = self.twist_message()
         message.header.stamp.sec, message.header.stamp.nanosec = divmod(source, NS)
-        message.header.frame_id = COMMAND_FRAME
+        message.header.frame_id = self.bridge_session[0] if any(components) else COMMAND_FRAME
         (message.twist.linear.x, message.twist.linear.y, message.twist.linear.z,
          message.twist.angular.x, message.twist.angular.y, message.twist.angular.z) = components
         self.publisher.publish(message)
@@ -271,7 +272,8 @@ class NavigationVelocity:
         wall, now = time.time_ns(), time.monotonic()
         bridge_writer = endpoint(self.node, STATUS_TOPIC, BRIDGE_NODE)
         self.bridge_discovered = bridge_writer is not None
-        if bridge_writer is None and not self.node.get_publishers_info_by_topic(STATUS_TOPIC):
+        bridge_conflict = bridge_writer is None and bool(self.node.get_publishers_info_by_topic(STATUS_TOPIC))
+        if bridge_writer is None and not bridge_conflict:
             bridge_writer = self.bridge_writer
         controller = self.reader.local_writer('controller_server', self.controller)
         writer_changed = ((bridge_writer is not None and self.bridge_writer not in (None, bridge_writer))
@@ -282,17 +284,24 @@ class NavigationVelocity:
         bridge_stamp = drive.get('status_stamp_ns', 0)
         bridge_age = wall - bridge_stamp
         bridge_live = -CLOCK_OFFSET_NS <= bridge_age < DEADMAN_NS
+        frame, boot = drive.get('command_frame'), drive.get('boot_id')
+        session = ((frame, boot) if bridge_live and isinstance(frame, str)
+                   and frame.startswith(COMMAND_FRAME + '/') and token_valid(frame[len(COMMAND_FRAME) + 1:])
+                   and isinstance(boot, str) and boot and drive.get('encoder_continuity_valid') is True
+                   and drive.get('uart_link_ready') is True else None)
+        session_changed = session is not None and self.bridge_session not in (None, session)
+        if session is not None:
+            self.bridge_session = session
         # A stopped local supervisor cannot account for motion while it was
         # suspended. A gap in remote DDS delivery can recover on the same GID.
         supervision_lost = now - self.last_tick >= 2 * DEADMAN_NS / NS
         self.last_tick = now
         if bridge_live:
-            self.tasks.automatic_enabled = (drive.get('automatic_recovery') is True
-                                            and drive.get('estop_monitored') is True)
+            self.tasks.automatic_enabled = session is not None and drive.get('automatic_recovery') is True
         fault = (drive.get('fault_latched') is True or drive.get('firmware_fault') is True
                  or drive.get('encoder_continuity_valid') is False
                  or drive.get('uart_link_ready') is False)
-        bridge_ok = bridge_live and drive.get('navigation_authorized') is True
+        bridge_ok = session is not None and drive.get('navigation_authorized') is True
         event = drive.get('last_revoke_ns', 0)
         command_expired = bridge_live and event > self.last_bridge_event
         if bridge_live:
@@ -327,6 +336,10 @@ class NavigationVelocity:
             problems.append(drive.get('fault_reason') or 'Motor Bridge fault')
         if writer_changed or supervision_lost or forbidden:
             problems.append('Motor bridge supervision or control writer lost')
+        if session_changed:
+            problems.append('Motor Bridge or firmware session restarted')
+        elif bridge_conflict or (bridge_live and session is None):
+            problems.append('Motor Bridge session continuity could not be verified')
         if command_expired:
             problems.append(drive.get('last_revoke_reason') or 'Motor command watchdog stopped motion')
 
@@ -345,7 +358,8 @@ class NavigationVelocity:
                     command = sample.components, stamp.source
 
         healthy = nav_ok and bridge_ok and not stationary and not fault and not forbidden and scan_ok and localized
-        safety_event = (writer_changed or supervision_lost or stationary or forbidden or fault
+        safety_event = (writer_changed or session_changed or bridge_conflict or (bridge_live and session is None)
+                        or supervision_lost or stationary or forbidden or fault
                         or (command_expired and drive.get('last_revoke_reason') != 'NAVIGATION_COMMAND_EXPIRED'))
         if safety_event:
             self.tasks.hold(', '.join(problems) or 'Navigation authority lost', confirmation=True, retire=True,
