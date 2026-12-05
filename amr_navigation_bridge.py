@@ -142,6 +142,9 @@ class ContinuousBridge(FirmwareLink, WheelDrive):
         self.stationary_only = stationary_only
         self.estop = estop
         self.uart_query_ms = self.joint_gap_ms = None
+        # Shared timer diagnostics read these fields in both modes. Manual
+        # does not collect these command timings, so keep them explicitly None.
+        self.command_dds_ms = self.command_to_uart_ms = self.uart_velocity_ms = None
         self.loop_interval_ms = self.loop_duration_ms = None
         self.last_loop_started = None
         self.last_joint_ns = 0
@@ -372,7 +375,6 @@ class NavigationBridge(ContinuousBridge):
         self.link_until = 0.
         self.last_revoke_reason = None
         self.last_revoke_ns = 0
-        self.command_dds_ms = self.command_to_uart_ms = self.uart_velocity_ms = None
         self.last_command_details = {}
         self.previous_command_stamp_ns = 0
 

@@ -1,6 +1,7 @@
 """Executed mock-UART checks for Pi bridge diagnostics."""
-import json
+from contextlib import contextmanager
 import importlib.util
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -11,7 +12,8 @@ from unittest.mock import patch
 
 from amr_diagnostics import JsonlDiagnostics
 from amr_ground_protocol import DEADMAN_NS, NS
-from amr_navigation_bridge import NavigationBridge, PiScanObserver, optional_scan_observer
+from amr_navigation_bridge import (NavigationBridge, PiScanObserver,
+                                   bridge_tick_fields, optional_scan_observer)
 from amr_navigation_link import COMMAND_FRAME, VelocitySample, ZERO_TWIST
 from amr_ros2_bridge_v3 import Uart
 from test_amr_ros2_bridge_v3 import Clock
@@ -70,8 +72,82 @@ def run_scenario(directory=None):
 
 
 class PiDiagnosticsTest(unittest.TestCase):
+    def test_runtime_timer_supports_both_bridge_modes_with_diagnostics_toggle(self):
+        try:
+            import rclpy  # noqa: F401
+        except ImportError as exc:
+            self.skipTest(f'ROS 2 Humble environment unavailable: {exc}')
+        from amr_navigation_bridge import ManualBridge, NavigationBridge, run
+
+        class RuntimeClock:
+            def __init__(self):
+                self.seconds = 1.0
+                self.started = time.monotonic()
+
+            def now(self):
+                return self.seconds + time.monotonic() - self.started
+
+            def wall(self):
+                return 1_700_000_000_000_000_000 + round(self.now() * 1e9)
+
+        class EmptyReader:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def read(self):
+                return None
+
+        for manual in (False, True):
+            for enabled in (False, True):
+                with self.subTest(manual=manual, diagnostics=enabled), \
+                        tempfile.TemporaryDirectory() as directory:
+                    clock = RuntimeClock()
+                    serial = Firmware33(clock)
+                    bridge_class = ManualBridge if manual else NavigationBridge
+
+                    @contextmanager
+                    def mock_uart(_port):
+                        yield Uart(serial, clock.now)
+
+                    def make_bridge(*args, **kwargs):
+                        kwargs.update(
+                            monotonic=clock.now, wall_ns=clock.wall,
+                            sleep=lambda seconds: setattr(clock, 'seconds', clock.seconds + seconds),
+                            report=lambda _message: None)
+                        return bridge_class(*args, **kwargs)
+
+                    def endpoint(*_args, **_kwargs):
+                        if enabled:
+                            time.sleep(.075)  # Force the runtime loop-overrun diagnostic branch.
+                        return b'owner'
+
+                    env = {'AMR_DIAGNOSTICS': '1' if enabled else '0',
+                           'AMR_DIAGNOSTICS_DIR': directory,
+                           'ROS_DOMAIN_ID': '225', 'ROS_LOCALHOST_ONLY': '1'}
+                    with (patch.dict('os.environ', env),
+                          patch('rclpy.ok', side_effect=[True, False]),
+                          patch('amr_navigation_bridge.exclusive_uart', mock_uart),
+                          patch('amr_navigation_bridge.VelocityReader', new=EmptyReader),
+                          patch('amr_navigation_bridge.endpoint', side_effect=endpoint),
+                          patch('amr_navigation_bridge.ManualBridge', side_effect=make_bridge),
+                          patch('amr_navigation_bridge.NavigationBridge', side_effect=make_bridge)):
+                        self.assertEqual(0, run('/dev/mock', '/lib/mock.so', False, None, manual))
+
+                    self.assertFalse(serial.armed or serial.running)
+                    if enabled:
+                        rows = [json.loads(line)
+                                for path in Path(directory).glob('*.jsonl')
+                                for line in path.read_text().splitlines()]
+                        ticks = [row for row in rows if row['event'] == 'bridge_tick']
+                        overruns = [row for row in rows if row['event'] == 'control_loop_overrun']
+                        self.assertTrue(ticks)
+                        self.assertTrue(overruns)
+                        if manual:
+                            self.assertTrue(all(row['uart_velocity_ms'] is None for row in ticks))
+                            self.assertTrue(all(row['command_dds_timestamp_delta_ms'] is None
+                                                for row in ticks))
+
     def test_periodic_bridge_event_merges_duplicate_command_context_once(self):
-        from amr_navigation_bridge import bridge_tick_fields
         bridge = types.SimpleNamespace(
             diag_context=lambda: {'cross_host_one_way_latency_ms': None,
                                   'clock_verification': 'unverified_for_one_way_latency',
