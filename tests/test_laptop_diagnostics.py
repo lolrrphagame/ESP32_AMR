@@ -180,7 +180,7 @@ class LaptopDiagnosticsTest(TestCase):
         gate.string_message = lambda **values: values
         with patch('amr_navigation_velocity.time.time_ns', return_value=wall), \
                 patch('amr_navigation_velocity.time.monotonic', return_value=1.), \
-                patch('amr_navigation_velocity.endpoint', return_value=b'bridge'), \
+                patch('amr_navigation_velocity.sole_writer', return_value=b'bridge'), \
                 patch('amr_navigation_velocity.native_goal', return_value=(Obj(stamp=stamp), False)):
             gate.tick()
         self.assertEqual(1, gate.reader.read.call_count)

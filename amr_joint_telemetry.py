@@ -10,7 +10,7 @@ import time
 
 from amr_ground_protocol import NS, telemetry_qos
 from amr_link_metrics import LinkMetrics, PeriodicLinkReport, summarize
-from amr_ros2_bridge_v3 import CPR, DEADMAN_S
+from amr_motor_uart import CPR, DEADMAN_S
 
 
 # ROS stamp (ns), monotonic measurement time (s), ticks and measured RPM.

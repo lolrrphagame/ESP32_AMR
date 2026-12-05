@@ -27,42 +27,12 @@ from amr_ros2_bridge_v3_1 import (
     twist_components,
 )
 
-ACTIVE = (Transition.STARTING, State.RUNNING)
-REENTRY_RPM = 5.5
-REENTRY_S = 0.12
+from amr_wheel_drive import (ACTIVE, Limits, MIN_START_LINEAR, MIN_START_ANGULAR,
+                             REENTRY_RPM, REENTRY_S, WheelDrive)
+
 GROUND_DEFAULT_S = 10.0
 GROUND_MAX_S = 120.0
-MIN_START_LINEAR = MIN_ACTIVE_RPM * MPS_PER_RPM
-MIN_START_ANGULAR = 2 * MIN_START_LINEAR / WHEEL_SEPARATION_M
-
-
-@dataclass(frozen=True)
-class Limits:
-    linear: float = MAX_LINEAR_MPS
-    angular: float = MAX_ANGULAR_RPS
-    wheel: float = MAX_WHEEL_RPM
-
-    def __post_init__(self):
-        if not (MIN_START_LINEAR <= self.linear <= MAX_LINEAR_MPS
-                and MIN_START_ANGULAR <= self.angular <= MAX_ANGULAR_RPS
-                and MIN_ACTIVE_RPM <= self.wheel <= MAX_WHEEL_RPM):
-            raise ValueError('commissioning limits must contain the 5 RPM startup pair and obey phase maxima')
-
-    def targets(self, components):
-        requested, _ = wheel_targets(components)
-        vx, wz = components[0], components[5]
-        # Reserve trim even for asymmetric forward pairs. Interpolated setpoints
-        # can cross the firmware sync band while slewing between those pairs.
-        margin = SYNC_MARGIN_RPM if min(requested) > 0 and self.wheel >= 6.99999 else 0.0
-        roundoff = 1 - 1e-7
-        linear_cap = max(MIN_START_LINEAR, self.linear * roundoff)
-        angular_cap = max(MIN_START_ANGULAR, self.angular * roundoff)
-        ratio = max(1.0, abs(vx) / linear_cap, abs(wz) / angular_cap,
-                    max(map(abs, requested)) / (self.wheel - margin))
-        return requested, tuple(rpm / ratio for rpm in requested), (vx / ratio, wz / ratio)
-
-
-class BridgeV32(BridgeV31):
+class BridgeV32(WheelDrive, BridgeV31):
     starts_arm_budget = True
 
     def __init__(self, uart, commissioning=None, source=None, duration=None, limits=Limits(), *, metrics=None, **kwargs):
@@ -75,12 +45,10 @@ class BridgeV32(BridgeV31):
             raise ValueError('raised commissioning uses the fixed 15-second bench budget')
         if duration is not None and not 1.0 <= duration <= GROUND_MAX_S:
             raise ValueError('ground duration must be between 1 and 120 seconds')
-        super().__init__(uart, Mode.CONTINUOUS if commissioning else Mode.READ_ONLY, **kwargs)
+        super().__init__(uart, Mode.CONTINUOUS if commissioning else Mode.READ_ONLY, limits=limits, metrics=metrics, **kwargs)
         self.commissioning, self.source = commissioning, source
         self.duration = SESSION_MAX_S if commissioning == 'raised' else (
             (duration if duration is not None else GROUND_DEFAULT_S) if commissioning else None)
-        self.limits = limits
-        self.metrics = metrics
         self.session = secrets.token_hex(16) if commissioning else None
         self.clock = WallClockGuard(self.now, self.wall_ns)
         self.challenges = {}
@@ -92,59 +60,12 @@ class BridgeV32(BridgeV31):
         self.clock_status = 'WAITING' if commissioning else None
         self.authorized_after = 0
         self.last_stamp = None
-        self.requested_body = self.limited_body = None
-        self.stop_reason = None
-        self.low_inhibited = False
-        self.zero_after_inhibit = False
-        self.reentry = None
-        self.encoder_boot = None
-        self.encoder_valid = False
-        self.encoder_invalid_reason = None
-        self.previous_encoder = None
-        self.feedback_stamp_ns = None
         self.pi_nav2 = False
 
     def start(self):
         super().start()
         if self.commissioning and self.state != State.FAULT_LATCHED and self.protocol != self.extended_version:
             self.latch('ground commissioning requires firmware V3.1')
-
-    def query(self):
-        previous = self.previous_encoder
-        started = time.monotonic() if self.metrics else None
-        try:
-            feedback = super().query()
-            self.feedback_stamp_ns = self.wall_ns()
-        finally:
-            if self.metrics:
-                self.metrics.sample('uart_query_ms', (time.monotonic() - started) * 1000)
-        if self.encoder_boot is None:
-            self.encoder_boot = feedback.boot
-        if self.encoder_boot is None:
-            self.encoder_valid = False
-        elif feedback.boot != self.encoder_boot:
-            self.encoder_invalid_reason = 'firmware boot identity changed'
-        elif feedback.reason == 'ENCODER':
-            self.encoder_invalid_reason = 'firmware encoder fault'
-        elif previous is not None:
-            previous_ticks, previous_at = previous
-            # Bound jumps by the firmware's existing 160 RPM measured speed ceiling.
-            max_delta = 200 + (self.feedback_at - previous_at) * 160 * CPR / 60
-            if any(abs(a - b) > max_delta for a, b in zip(feedback.ticks, previous_ticks)):
-                self.encoder_invalid_reason = 'discontinuous encoder count'
-        self.previous_encoder = feedback.ticks, self.feedback_at
-        self.encoder_valid = self.encoder_boot is not None and self.encoder_invalid_reason is None
-        return feedback
-
-    def check_feedback(self, **kwargs):
-        if self.encoder_invalid_reason:
-            raise ProtocolError(self.encoder_invalid_reason)
-        super().check_feedback(**kwargs)
-
-    def begin_stop(self, reason='PREFLIGHT'):
-        self.stop_reason = reason
-        self.reentry = None
-        super().begin_stop()
 
     def check_session(self):
         if self.session_deadline is not None and self.now() + SESSION_STOP_MARGIN_S >= self.session_deadline:
@@ -358,25 +279,6 @@ class BridgeV32(BridgeV31):
             raise AuthorityError('navigation feedback expired')
         return max(age, DEADMAN_NS - remaining)
 
-    def readmit(self, source_ns):
-        minimum = MIN_ACTIVE_RPM if self.zero_after_inhibit else REENTRY_RPM
-        if any(0 < abs(rpm) < minimum for rpm in self.limited):
-            self.reentry = None
-            return False
-        pattern = directions(self.limited)
-        if self.reentry:
-            since, last, previous_pattern, count = self.reentry
-        else:
-            since, last, previous_pattern, count = source_ns, source_ns, pattern, 0
-        if pattern != previous_pattern or source_ns - last >= DEADMAN_NS:
-            since, count = source_ns, 0
-        self.reentry = (since, source_ns, pattern, count + 1)
-        if count + 1 >= 3 and source_ns - since >= round(REENTRY_S * NS):
-            self.low_inhibited = self.zero_after_inhibit = False
-            self.reentry = None
-            return True
-        return False
-
     def tick(self):
         if not self.commissioning:
             super().tick()
@@ -447,18 +349,6 @@ class BridgeV32(BridgeV31):
         })
         return result
 
-    def shutdown(self, *, stationary=False):
-        if not self.commissioning and not stationary:
-            return super().shutdown()
-        if self.commissioning:
-            self.latch('operator cancellation or ROS shutdown')
-        try:
-            self.verify_stationary_stop()
-        except (RuntimeError, OSError) as exc:
-            self.report(f'FINAL STATIONARY STOP UNVERIFIED: {exc}. CUT MOTOR POWER PHYSICALLY.')
-            return False
-        self.report('Final STOP and stationary feedback verified')
-        return True
 
 
 def attach_bridge_link(node, executor, bridge, *, status_topic=STATUS_TOPIC,

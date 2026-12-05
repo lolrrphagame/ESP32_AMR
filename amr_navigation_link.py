@@ -23,8 +23,10 @@ ANGULAR_SPEEDS = (.20, .25)
 
 def endpoint(node, topic, name, namespace='/', *, previous=None):
     writers = node.get_publishers_info_by_topic(topic)
-    if not writers:
-        return previous
+    return sole_writer(writers, name, namespace) if writers else previous
+
+
+def sole_writer(writers, name, namespace='/'):
     if len(writers) == 1 and (writers[0].node_namespace, writers[0].node_name) == (namespace, name):
         return bytes(writers[0].endpoint_gid)
     return None
@@ -77,8 +79,10 @@ class VelocityReader:
 
     def local_writer(self, name, previous=None):
         writer = endpoint(self.node, self.topic, name, previous=previous)
-        if writer is None:
-            return None
+        # A DDS endpoint retains its host identity for the lifetime of its GID.
+        # Still inspect the current publisher set on every call to reject conflicts.
+        if writer is None or writer == previous:
+            return writer
         for sub in self.node.get_subscriptions_info_by_topic(self.topic):
             if (sub.node_namespace, sub.node_name) == ('/', self.node.get_name()):
                 # Fast DDS uses the first four GUID bytes for same-host comparison.

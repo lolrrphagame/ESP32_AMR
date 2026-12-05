@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import re
 import time
 
-from amr_ros2_bridge_v3 import DEADMAN_S
+from amr_motor_uart import DEADMAN_S
 
 GROUND_TOPIC = '/amr_bridge/ground_cmd_vel'
 CONTROL_TOPIC = '/amr_bridge/ground_control'

@@ -3,11 +3,11 @@ import unittest
 
 from amr_ground_protocol import DEADMAN_NS, NS
 from amr_navigation_bridge import NavigationBridge
-from amr_navigation_link import COMMAND_FRAME, FeedbackWindow, VelocitySample, ZERO_TWIST
-from amr_navigation_task import NavigationTasks, Task
+from amr_navigation_link import COMMAND_FRAME, FeedbackWindow, VelocityReader, VelocitySample, ZERO_TWIST
+from amr_navigation_task import ABORTED, ROUTE, NavigationTasks, Task
 from amr_navigation_velocity import running_session_continuity
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from amr_ros2_bridge_v3 import State, Uart
 from test_amr_ros2_bridge_v3 import Clock
 from test_amr_uart_startup import Firmware33
@@ -151,6 +151,28 @@ class NavigationTest(unittest.TestCase):
         self.assertFalse(self.uart.running)
 
 
+class ControllerOwnerTest(unittest.TestCase):
+    def test_cached_local_identity_still_requires_exclusive_writer(self):
+        reader = VelocityReader.__new__(VelocityReader)
+        reader.node = Mock()
+        reader.topic = '/amr/nav2_cmd_vel'
+        reader.node.get_name.return_value = 'reader'
+        writer = SimpleNamespace(node_name='controller_server', node_namespace='/', endpoint_gid=b'host1')
+        sub = SimpleNamespace(node_name='reader', node_namespace='/', endpoint_gid=b'host2')
+        publishers = reader.node.get_publishers_info_by_topic
+        subscriptions = reader.node.get_subscriptions_info_by_topic
+        publishers.return_value = [writer]
+        subscriptions.return_value = [sub]
+        previous = reader.local_writer('controller_server')
+        self.assertEqual(previous, b'host1')
+        self.assertEqual(reader.local_writer('controller_server', previous), previous)
+        publishers.return_value = [writer, writer]
+        self.assertIsNone(reader.local_writer('controller_server', previous))
+        subscriptions.assert_called_once()
+        publishers.return_value = [SimpleNamespace(**{**vars(writer), 'endpoint_gid': b'else1'})]
+        self.assertIsNone(reader.local_writer('controller_server', previous))
+
+
 class SessionContinuityTest(unittest.TestCase):
     def setUp(self):
         self.task = SimpleNamespace(phase='running', handle=object(), native_status='executing')
@@ -232,6 +254,45 @@ class ResumeTest(unittest.TestCase):
         self.assertEqual('running', task.phase)
         self.assertEqual(NS, task.command_after_ns)
         self.assertEqual('Resume applied', task.resume_notice)
+
+
+class AutomaticRetryTest(unittest.TestCase):
+    def setUp(self):
+        self.operator = SimpleNamespace(is_cancel_requested=False)
+        self.tasks = NavigationTasks.__new__(NavigationTasks)
+        self.tasks.task = Task(ROUTE, self.operator, native_id=b'first', handle=object())
+        self.tasks.automatic_enabled = True
+        self.tasks.resume_ready = False
+        self.tasks.diag = None
+        self.tasks.owner_live = lambda _: True
+
+    def abort(self, native_id, phase='running'):
+        task = self.tasks.task
+        task.native_id, task.handle, task.phase = native_id, object(), phase
+        task.confirmation_required = False
+        response = SimpleNamespace(status=ABORTED, result=SimpleNamespace())
+        future = SimpleNamespace(exception=lambda: None, result=lambda: response)
+        self.tasks.result(task, native_id, future)
+
+    def test_repeated_aborts_during_recoverable_holds_preserve_retry(self):
+        for goal in (b'first', b'second', b'third'):
+            self.abort(goal, phase='paused')
+            self.assertFalse(self.tasks.task.confirmation_required)
+            self.assertEqual(self.tasks.task.automatic_retries, 0)
+        self.abort(b'failed')
+        self.assertEqual(self.tasks.task.automatic_retries, 1)
+
+    def test_only_one_automatic_restart_then_operator_confirmation(self):
+        with patch('time.monotonic', return_value=10.):
+            self.abort(b'first')
+        self.assertEqual(1, self.tasks.task.automatic_retries)
+        self.assertFalse(self.tasks.task.confirmation_required)
+        self.assertEqual(12., self.tasks.task.retry_at)
+
+        self.abort(b'second')
+        self.assertEqual(1, self.tasks.task.automatic_retries)
+        self.assertTrue(self.tasks.task.confirmation_required)
+        self.assertEqual(0., self.tasks.task.retry_at)
 
 
 if __name__ == '__main__':

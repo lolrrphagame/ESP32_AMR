@@ -16,24 +16,12 @@ from amr_ros2_bridge_v3 import (
     State, Uart, directions, wheel_targets,
 )
 
+from amr_motor_uart import (LOW_CANDIDATES, MPS_PER_RPM, SYNC_MARGIN_RPM, Mode, MotorFeedback,
+                            Transition, exclusive_uart)
+
 LOW_TOPIC = '/amr_bridge/low_speed_cmd_vel'
-LOW_CANDIDATES = (2, 3, 4, 5)
 LOW_CAPABILITIES = 'CAPS PV=3.1 CAP=ARM_LOW,LOW_FIXED_PAIR,LOW_SESSION_15S'
 CAPABILITIES_DISABLED = 'CAPS PV=3.1 CAP=NONE'
-SYNC_MARGIN_RPM = 1.0
-MPS_PER_RPM = 2 * math.pi * WHEEL_RADIUS_M / 60
-
-
-class Mode(str, Enum):
-    READ_ONLY = 'read-only'
-    CONTINUOUS = 'continuous-bench'
-    LOW = 'low-speed-bench'
-
-
-class Transition(str, Enum):
-    STARTING = 'STARTING'
-
-
 def twist_components(twist):
     return (twist.linear.x, twist.linear.y, twist.linear.z,
             twist.angular.x, twist.angular.y, twist.angular.z)
@@ -83,75 +71,7 @@ class Nav2Monitor:
         return Preview('ELIGIBLE_FOR_REVIEW', requested, limited, upper_bound)
 
 
-@contextmanager
-def exclusive_uart(port_name):
-    import fcntl
-    import termios
-    import serial
-
-    port = serial.Serial(port_name, UART_BAUD, timeout=0.004, write_timeout=0.025,
-                         exclusive=True)
-    try:
-        fcntl.ioctl(port.fileno(), termios.TIOCEXCL)
-        try:
-            yield Uart(port)
-        finally:
-            # Release the kernel TTY claim before the next explicitly staged session.
-            # pyserial still holds its advisory lock until close.
-            fcntl.ioctl(port.fileno(), termios.TIOCNXCL)
-    finally:
-        port.close()
-
-
-class BridgeV31(GuardedBridge):
-    extended_version = '3.1'
-
-    def __init__(self, uart, mode=Mode.READ_ONLY, low_rpm=None, **kwargs):
-        self.mode = Mode(mode)
-        if ((self.mode == Mode.LOW and (type(low_rpm) is not int or abs(low_rpm) not in LOW_CANDIDATES))
-                or (self.mode != Mode.LOW and low_rpm is not None)):
-            raise ValueError('a signed candidate of 2, 3, 4 or 5 RPM is required only in low mode')
-        self.low_rpm = low_rpm
-        super().__init__(uart, bench=self.mode != Mode.READ_ONLY, **kwargs)
-        self.extended_status = False
-        self.low_capable = False
-        self.low_run_consumed = False
-        self.feedback_version = None
-        self.sync_correction = None
-        self.acknowledged = None
-        self.acknowledged_at = None
-        self.stop_verified = False
-
-    def query(self):
-        return self._parse_feedback(self.uart.exchange('Q', 'STATUS ', prefix=True))
-
-    def _parse_feedback(self, reply):
-        tokens = reply.split()
-        versions = [token[3:] for token in tokens if token.startswith('PV=')]
-        corrections = [token[3:] for token in tokens if token.startswith('SC=')]
-        if versions not in ([], [self.extended_version]) or len(versions) != len(corrections):
-            raise ProtocolError('invalid firmware version or sync fields in Q')
-        try:
-            correction = float(corrections[0]) if corrections else None
-        except ValueError as exc:
-            raise ProtocolError('invalid straight-sync correction') from exc
-        if correction is not None and not -SYNC_MARGIN_RPM <= correction <= SYNC_MARGIN_RPM:
-            raise ProtocolError('straight-sync correction exceeds advertised bound')
-        is_low = 'MODE=LOW' in tokens
-        if is_low:
-            if versions != [self.extended_version] or correction != 0:
-                raise ProtocolError('invalid low-mode feedback')
-            # V3 validates all shared fields and the armed/mode invariants.
-            tokens[tokens.index('MODE=LOW')] = 'MODE=CONT'
-        feedback = Feedback.parse(' '.join(tokens))
-        if versions and (feedback.boot is None or None in feedback.duty):
-            raise ProtocolError('extended Q is missing boot identity or PWM feedback')
-        self.feedback = replace(feedback, mode='LOW') if is_low else feedback
-        self.feedback_at = self.now()
-        self.feedback_version = versions[0] if versions else None
-        self.sync_correction = correction
-        return self.feedback
-
+class BridgeV31(MotorFeedback, GuardedBridge):
     def start(self):
         try:
             feedback = self.query()
@@ -175,29 +95,6 @@ class BridgeV31(GuardedBridge):
                 self.begin_stop()
         except (RuntimeError, OSError) as exc:
             self.latch(str(exc))
-
-    def check_feedback(self, *, armed=None, running=None):
-        feedback = self.feedback
-        if feedback.fault:
-            raise ProtocolError(f'firmware fault {feedback.reason}')
-        if (feedback.boot, feedback.counters) != self.baseline:
-            raise ProtocolError('firmware reset or fault counters changed')
-        if (self.feedback_version == self.extended_version) != self.extended_status:
-            raise ProtocolError('firmware status version changed')
-        if armed is not None and feedback.armed != armed:
-            raise ProtocolError('unexpected firmware arm state')
-        if running is not None and feedback.running != running:
-            raise ProtocolError('unexpected firmware run state')
-        expected_mode = 'LOW' if self.mode == Mode.LOW else 'CONT'
-        if self.bench and feedback.armed and feedback.mode != expected_mode:
-            raise ProtocolError('firmware armed in unexpected mode')
-
-    def verify_stop(self):
-        self.stop_verified = False
-        super().verify_stop()
-        if any(duty not in (0.0, None) for duty in self.feedback.duty):
-            raise ProtocolError('firmware reports nonzero PWM after STOP')
-        self.stop_verified = True
 
     def command(self, components, source_ns):
         active = self.state in (Transition.STARTING, State.RUNNING)
@@ -235,19 +132,6 @@ class BridgeV31(GuardedBridge):
         except (ValueError, RuntimeError, OSError) as exc:
             self.latch(str(exc))
 
-    def send_velocity(self, starting):
-        if self.mode == Mode.LOW:
-            self.check_session()
-            self.require_fresh()
-            self.uart.exchange(f'V {self.low_rpm} {self.low_rpm}', 'OK V')
-            self.sent = (self.low_rpm, self.low_rpm)
-            self.low_run_consumed = True
-        else:
-            super().send_velocity(starting)
-        self.acknowledged = self.sent
-        self.acknowledged_at = self.now()
-        self.state = Transition.STARTING if starting else State.RUNNING
-
     def tick(self):
         try:
             if self.state != State.FAULT_LATCHED:
@@ -280,59 +164,6 @@ class BridgeV31(GuardedBridge):
                 self.send_velocity(starting=True)
         except (RuntimeError, OSError) as exc:
             self.latch(str(exc))
-
-    def status(self):
-        status = super().status()
-        age = status['feedback_age_s']
-        status.update({
-            'version': '3.1',
-            'bridge_mode': self.mode.value,
-            'acknowledged_rpm': self.acknowledged,
-            'acknowledgement_age_s': (self.now() - self.acknowledged_at
-                                       if self.acknowledged_at is not None else None),
-            'firmware_run_confirmed': self.state == State.RUNNING and bool(
-                self.feedback and self.feedback.running and age < DEADMAN_S),
-            'firmware_stationary': self.feedback.stationary if self.feedback else None,
-            'stationary_ready': self.state == State.READY and self.stop_verified and bool(
-                self.feedback and self.feedback.stationary and age < DEADMAN_S),
-            'stop_verified': self.stop_verified,
-            'encoder_ticks': self.feedback.ticks if self.feedback else None,
-            'boot_id': self.feedback.boot if self.feedback else None,
-            'straight_sync_correction_rpm': self.sync_correction,
-            'low_speed_capable': self.low_capable,
-            'low_rpm': self.low_rpm,
-            'low_run_consumed': self.low_run_consumed,
-        })
-        return status
-
-    def verify_stationary_stop(self, sleep=time.sleep):
-        """Repeat STOP verification and observe quiet feedback even after a fault."""
-        if self.state != State.FAULT_LATCHED:
-            self.state = State.STOPPING
-            self.command_at = None
-        self.verify_stop()
-        boot = self.feedback.boot
-        if boot is None or (self.baseline is not None and boot != self.baseline[0]):
-            raise ProtocolError('firmware boot identity unavailable or changed before final stop')
-        deadline = self.now() + SETTLE_TIMEOUT_S
-        quiet_at = ticks = None
-        while self.now() < deadline:
-            feedback = self.query()
-            now = self.now()
-            if feedback.boot != boot or feedback.armed or feedback.running or feedback.duty != ZERO:
-                raise ProtocolError('reset, activity or invalid PWM during final stationary verification')
-            quiet = feedback.stationary and all(abs(rpm) < STATIONARY_RPM for rpm in feedback.measured)
-            if not quiet:
-                quiet_at = ticks = None
-            elif ticks != feedback.ticks:
-                quiet_at, ticks = now, feedback.ticks
-            elif now - quiet_at >= SETTLE_S:
-                if self.state != State.FAULT_LATCHED:
-                    self.source_cutoff = self.wall_ns()
-                    self.state = State.READY
-                return feedback
-            sleep(LOOP_PERIOD_S)
-        raise ProtocolError('final wheel stationary verification timed out')
 
 
 def confirm_bench(mode, signed_rpm=None):

@@ -19,6 +19,7 @@ NATIVE_PREFIX = '/amr/native'
 ACCEPTED, EXECUTING, CANCELING, SUCCEEDED, CANCELED, ABORTED = range(1, 7)
 ACK_TIMEOUT_S = 3.
 RETRY_DELAY_S = 2.
+MAX_AUTOMATIC_RETRIES = 1
 
 
 @dataclass
@@ -47,6 +48,7 @@ class Task:
     retire_native: bool = False
     command_after_ns: int = 0
     retry_at: float = 0.
+    automatic_retries: int = 0
     cancel_sent: bool = False
     cancel_at: float = 0.
     reason: str = ''
@@ -55,12 +57,6 @@ class Task:
     rviz_writer: bytes | None = None
     web_resume_seen: int = 0
     web_stop_seen: int = 0
-
-    @property
-    def native_kind(self):
-        # Humble ThroughPoses prunes nearby poses for planning. The follower
-        # advances only after the per-pose action and waypoint task succeed.
-        return WAYPOINTS if self.kind == ROUTE else self.kind
 
     @property
     def poses(self):
@@ -83,8 +79,8 @@ class NavigationTasks:
         self.node, self.web_only, self.rviz_owner = node, web_only, rviz_owner
         self.future, self.uuid = Future, UUID
         self.types = dict(zip(ROOTS, (NavigateToPose, NavigateThroughPoses, FollowWaypoints)))
-        self.clients = {kind: ActionClient(node, self.types[kind], NATIVE_PREFIX + kind)
-                        for kind in (NAVIGATE, WAYPOINTS)}
+        self.clients = {kind: ActionClient(node, action, NATIVE_PREFIX + kind)
+                        for kind, action in self.types.items()}
         self.task = None
         self.last_result = None
         self.finished_ns = 0
@@ -206,12 +202,12 @@ class NavigationTasks:
             request = deepcopy(task.operator.request)
             poses = [request.pose]
         else:
-            request = self.types[WAYPOINTS].Goal(poses=deepcopy(task.poses[task.offset:]))
+            request = self.types[task.kind].Goal(poses=deepcopy(task.poses[task.offset:]))
             poses = request.poses
         stamp = self.node.get_clock().now().to_msg()
         for pose in poses:
             pose.header.stamp = stamp
-        client = self.clients[task.native_kind]
+        client = self.clients[task.kind]
         try:
             pending = client.send_goal_async(
                 request, goal_uuid=self.uuid(uuid=list(native_id)),
@@ -248,18 +244,23 @@ class NavigationTasks:
                 or bytes(message.goal_id.uuid) != task.native_id):
             return
         feedback = message.feedback
-        if task.native_kind == WAYPOINTS:
+        if task.kind == ROUTE:
+            remaining = feedback.number_of_poses_remaining
+            remaining_count = len(task.poses) - task.offset
+            index = min(len(task.poses) - 1, len(task.poses) - remaining)
+            if 0 <= remaining <= remaining_count and task.current < index:
+                previous = task.current
+                task.current = index
+                self.observe(task, 'WAYPOINT_CHANGED', waypoint=index + 1,
+                             previous_waypoint=previous + 1)
+        elif task.kind == WAYPOINTS:
             index = task.offset + feedback.current_waypoint
             if task.current <= index < len(task.poses):
                 previous = task.current
                 task.current = index
                 if previous != index:
                     self.observe(task, 'WAYPOINT_CHANGED', waypoint=index + 1)
-            if task.kind == WAYPOINTS:
-                feedback.current_waypoint = task.current
-            else:
-                feedback = self.types[ROUTE].Feedback(
-                    number_of_poses_remaining=len(task.poses) - task.current)
+            feedback.current_waypoint = task.current
         if task.phase == 'running':
             task.operator.publish_feedback(feedback)
 
@@ -274,24 +275,33 @@ class NavigationTasks:
         if status == ABORTED:
             self.observe(task, 'GOAL_ABORTED', scope='native',
                          reason='Native Nav2 aborted' if response is not None else 'Result unavailable')
-        missed = response.result.missed_waypoints if response and task.native_kind == WAYPOINTS else ()
+        missed = response.result.missed_waypoints if response and task.kind == WAYPOINTS else ()
         if missed:
             task.current = min(task.current, task.offset + min(missed))
         if task.phase == 'canceling' or task.operator.is_cancel_requested:
             self.finish(task, CANCELED)
-        elif status == SUCCEEDED and not missed and task.phase == 'running' and self.owner_live(task):
-            self.finish(task, status, response if task.kind != ROUTE else None)
+        elif status == SUCCEEDED and not missed and self.owner_live(task):
+            self.finish(task, status, response)
         elif task.phase == 'running' or not task.confirmation_required:
             if response is None:
                 task.native_status = 'unavailable'
             # Humble does not expose a planner error code on NavigateToPose.
             # An abort can be retried from fresh Nav2 inputs at a bounded rate.
-            recoverable = response is not None and (
-                status in (ABORTED, CANCELED) or task.phase == 'paused' and status == SUCCEEDED)
+            recoverable = response is not None and status in (ABORTED, CANCELED)
             reason = ('Waiting for safe path' if status == ABORTED else
                       f'Native Nav2 result: {task.native_status}')
-            self.hold(reason, confirmation=not (recoverable and self.automatic_enabled))
-            task.retry_at = time.monotonic() + RETRY_DELAY_S if recoverable else 0.
+            # A paused action can terminate while its sensor input is unavailable.
+            # Only failures during normal execution consume the mission retry.
+            interrupted = task.phase == 'paused' and not task.confirmation_required
+            auto_retry = (recoverable and self.automatic_enabled and not task.confirmation_required
+                          and (interrupted or task.automatic_retries < MAX_AUTOMATIC_RETRIES))
+            self.hold(reason, confirmation=not auto_retry)
+            if auto_retry:
+                if not interrupted:
+                    task.automatic_retries += 1
+                task.retry_at = time.monotonic() + RETRY_DELAY_S
+            else:
+                task.retry_at = 0.
 
     def finish(self, task, status, response=None, *, reason=None):
         if task.operator.is_cancel_requested:
@@ -387,6 +397,7 @@ class NavigationTasks:
             return response
         task.resume_requested = True
         task.resume_notice = ''
+        task.automatic_retries = 0
         self.observe(task, 'OPERATOR_RESUME', reason='Resume queued')
         response.success, response.message = True, 'Resume queued; waiting for safe motion'
         return response
@@ -421,6 +432,7 @@ class NavigationTasks:
                         and task.phase == 'paused' and task.confirmation_required):
                     task.resume_requested = True
                     task.resume_notice = ''
+                    task.automatic_retries = 0
                     self.observe(task, 'OPERATOR_RESUME', reason='Dashboard Resume queued')
 
         if not owner_live:

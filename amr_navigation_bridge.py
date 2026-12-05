@@ -15,10 +15,10 @@ from amr_manual_safety import SCAN_MAX_AGE_NS, safe_directions, scan_stamp
 from amr_manual_velocity import MANUAL_NODE, MANUAL_TOPIC, manual_press
 from amr_navigation_link import (ANGULAR_SPEEDS, BRIDGE_NODE, COMMAND_FRAME, LINEAR_SPEEDS, MOTOR_TOPIC, SOURCE_NODE,
                                  EstopContact, VelocityReader, endpoint, usable_scan)
-from amr_ros2_bridge_v3 import CPR, DEADMAN_S, LOOP_PERIOD_S, MIN_ACTIVE_RPM, ProtocolError, State, directions
-from amr_ros2_bridge_v3_1 import exclusive_uart
-from amr_ros2_bridge_v3_2 import ACTIVE
-from amr_ros2_bridge_v3_3 import BridgeV33
+from amr_motor_uart import CPR, DEADMAN_S, LOOP_PERIOD_S, MIN_ACTIVE_RPM, ProtocolError, State, directions
+from amr_motor_uart import exclusive_uart
+from amr_wheel_drive import ACTIVE, Mode, WheelDrive
+from amr_firmware_link import FirmwareLink
 
 
 class DiagnosticUart:
@@ -129,7 +129,7 @@ def optional_scan_observer(diagnostics):
     return PiScanObserver(diagnostics) if diagnostics is not None else None
 
 
-class ContinuousBridge(BridgeV33):
+class ContinuousBridge(FirmwareLink, WheelDrive):
     """Share UART exchange, encoder checks, measured STOP and the RPM ramp."""
 
     def __init__(self, uart, *, source, stationary_only=False, estop=None, diagnostics=None, **kwargs):
@@ -137,8 +137,8 @@ class ContinuousBridge(BridgeV33):
         self.diag_node = 'amr_navigation_bridge'
         self.stop_started_ns = None
         traced_uart = DiagnosticUart(uart, self) if diagnostics else uart
-        super().__init__(traced_uart, commissioning=None if stationary_only else 'ground',
-                         source=None if stationary_only else source, **kwargs)
+        super().__init__(traced_uart, Mode.READ_ONLY if stationary_only else Mode.CONTINUOUS, **kwargs)
+        self.source = None if stationary_only else source
         self.stationary_only = stationary_only
         self.estop = estop
         self.uart_query_ms = self.joint_gap_ms = None
@@ -169,10 +169,6 @@ class ContinuousBridge(BridgeV33):
 
     def uart_event(self, event, *, severity='INFO', **fields):
         self.diag_event(event, severity=severity, cause_code=self.stop_reason, **fields)
-
-    def check_session(self):
-        # Motion here is governed by the per-command watchdog.
-        pass
 
     def query(self):
         start = self.now()
@@ -323,17 +319,16 @@ class ContinuousBridge(BridgeV33):
         try:
             self.check_estop()
             self.expire()
-            if self.stationary_only or self.state == State.FAULT_LATCHED:
-                super().tick()
-                return
             active = self.state in ACTIVE
             self.query()
+            if self.state == State.FAULT_LATCHED:
+                return
             self.check_feedback(armed=active, running=active)
             if self.state == State.STOPPING:
                 self.settle()
             elif active:
                 self.send_velocity(starting=False)
-            elif self.state == State.READY and self.command_at is not None:
+            elif not self.stationary_only and self.state == State.READY and self.command_at is not None:
                 self.expire()
                 if self.command_at is None or not self.check_estop():
                     return
@@ -346,13 +341,15 @@ class ContinuousBridge(BridgeV33):
                 self.send_velocity(starting=True)
         except (RuntimeError, OSError) as exc:
             self.latch(str(exc))
+        finally:
+            self.poll_fault_diagnostics()
 
     def status(self):
         status = super().status()
-        for key in ('session_id', 'session_state', 'session_time_remaining_s', 'adapter_activation',
-                    'adapter_receipt_age_s', 'pi_nav2', 'clock_status', 'clock_proof_age_s',
-                    'source_age_s', 'stationary_source_cutoff_ns'):
-            status.pop(key, None)
+        status.update(command_source=self.source, requested_body=self.requested_body,
+                      limited_body=self.limited_body, stop_reason=self.stop_reason,
+                      low_speed_inhibited=self.low_inhibited, encoder_continuity_valid=self.encoder_valid,
+                      encoder_discontinuity_reason=self.encoder_invalid_reason)
         status['speed_choices'] = dict(linear=LINEAR_SPEEDS, angular=ANGULAR_SPEEDS,
                                        manual_default=(LINEAR_SPEEDS[0], ANGULAR_SPEEDS[-1]),
                                        navigation_default=(LINEAR_SPEEDS[-1], ANGULAR_SPEEDS[-1]))

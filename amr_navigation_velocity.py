@@ -12,8 +12,8 @@ from amr_ground_protocol import (AuthorityError, CLOCK_OFFSET_NS, DDSStamp,
                                  command_qos, metadata_executor, status_qos, token_valid)
 from amr_manual_safety import SCAN_MAX_AGE_NS
 from amr_navigation_link import (BRIDGE_NODE, COMMAND_FRAME, CONTROLLER_TOPIC, MOTOR_TOPIC, NAVIGATION_STATE,
-                                 SOURCE_NODE, ZERO_TWIST, VelocityReader, endpoint, usable_scan)
-from amr_ros2_bridge_v3 import wheel_targets
+                                 SOURCE_NODE, ZERO_TWIST, VelocityReader, sole_writer, usable_scan)
+from amr_motor_uart import wheel_targets
 
 from amr_navigation_task import (ACCEPTED, ACTIONS, CANCELING, EXECUTING, FOLLOW_PATH,
                                  NATIVE_PREFIX, NAVIGATE, WAYPOINTS, NavigationTasks)
@@ -28,10 +28,10 @@ def goal_id(info):
 
 
 def native_goal(task, active):
-    """Only the dispatched root and the stock follower's pose child can drive."""
+    """Only the dispatched root and (for FollowWaypoints) its pose child can drive."""
     roots = {key: entries for key, entries in active.items() if entries and key != FOLLOW_PATH}
     child = None
-    if task and task.native_kind == WAYPOINTS:
+    if task and task.kind == WAYPOINTS:
         children = roots.pop(NAVIGATE, ())
         if len(children) > 1:
             return None, True
@@ -45,12 +45,12 @@ def native_goal(task, active):
                 return None, True
     if not roots:
         return None, bool(active[FOLLOW_PATH]) and task is None
-    if task is None or set(roots) != {task.native_kind} or len(roots[task.native_kind]) != 1:
+    if task is None or set(roots) != {task.kind} or len(roots[task.kind]) != 1:
         return None, True
-    entry = roots[task.native_kind][0]
+    entry = roots[task.kind][0]
     if goal_id(entry.goal_info) != task.native_id:
         return None, True
-    if task.native_kind == WAYPOINTS:
+    if task.kind == WAYPOINTS:
         return (child.goal_info if child and child.status == entry.status == EXECUTING else None), False
     return (entry.goal_info if entry.status == EXECUTING else None), False
 
@@ -104,7 +104,6 @@ class NavigationVelocity:
                            self.costmap_updated, 1)
         self.buffer = Buffer()
         self.listener = TransformListener(self.buffer, node, spin_thread=False)
-        self.time = Time
         self.latest_time = Time()
         self.web_only = web_only and not stationary_only
         self.stationary_only = stationary_only
@@ -122,7 +121,7 @@ class NavigationVelocity:
             self.paths[raw] = node.create_publisher(RosPath, visual, qos_profile_action_status_default)
             executor.subscribe(node, RosPath, raw, lambda msg, meta, topic=raw: self.path(topic, msg, meta),
                                qos_profile_sensor_data)
-        self.status = {}
+        self.status = {name: [] for name in ACTIONS}
         self.drive = {}
         self.drive_writer = b''
         self.last_bridge_event = 0
@@ -173,7 +172,7 @@ class NavigationVelocity:
         self.status[name] = [entry for entry in message.status_list
                              if entry.status in (ACCEPTED, EXECUTING, CANCELING)]
         task = self.tasks.task
-        if (task and task.native_kind == name
+        if (task and task.kind == name
                 and task.native_status in ('pending', 'accepted', 'executing', 'canceling')):
             for entry in self.status[name]:
                 if goal_id(entry.goal_info) == task.native_id:
@@ -317,9 +316,10 @@ class NavigationVelocity:
     def control_tick(self):
         wall, now = time.time_ns(), time.monotonic()
         graph_started = time.monotonic_ns() if self.trace else 0
-        bridge_writer = endpoint(self.node, STATUS_TOPIC, BRIDGE_NODE)
+        publishers = self.node.get_publishers_info_by_topic(STATUS_TOPIC)
+        bridge_writer = sole_writer(publishers, BRIDGE_NODE)
         self.bridge_discovered = bridge_writer is not None
-        bridge_conflict = bridge_writer is None and bool(self.node.get_publishers_info_by_topic(STATUS_TOPIC))
+        bridge_conflict = bridge_writer is None and bool(publishers)
         if bridge_writer is None and not bridge_conflict:
             bridge_writer = self.bridge_writer
         controller = self.reader.local_writer('controller_server', self.controller)
@@ -350,7 +350,7 @@ class NavigationVelocity:
                  or drive.get('encoder_continuity_valid') is False
                  or drive.get('uart_link_ready') is False)
         task = self.tasks.task
-        active = {name: self.status.get(name, []) for name in ACTIONS}
+        active = self.status
         current_session_authorized = session is not None and drive.get('navigation_authorized') is True
         task_continuity = (not bridge_live and running_session_continuity(
             task, self.bridge_session, drive, self.drive_writer, bridge_writer))
@@ -418,6 +418,7 @@ class NavigationVelocity:
         safety_event = (writer_changed or session_changed or bridge_conflict or (bridge_live and session is None)
                         or supervision_lost or stationary or forbidden or fault
                         or (command_expired and drive.get('last_revoke_reason') != 'NAVIGATION_COMMAND_EXPIRED'))
+        safe = healthy and not safety_event and not command_expired
         if safety_event:
             self.tasks.hold(', '.join(problems) or 'Navigation authority lost', confirmation=True, retire=True,
                             wait_for_costmap=not scan_ok)
@@ -432,13 +433,13 @@ class NavigationVelocity:
                    and drive.get('stop_verified') is True)
         if task and task.phase != 'running':
             settled = settled and drive['status_stamp_ns'] > task.stopped_after + CLOCK_OFFSET_NS
-        self.tasks.update(now, wall, safe=healthy and not safety_event and not command_expired,
+        self.tasks.update(now, wall, safe=safe,
                           automatic=bridge_live and self.tasks.automatic_enabled and not fault,
                           settled=settled, local_costmap=self.local_costmap_stamp, active=active,
                           recovery_reason=', '.join(problems))
 
         holding = task is not None and task.phase != 'running'
-        allowed = (healthy and not safety_event and not command_expired and info and follow and task is self.tasks.task
+        allowed = (safe and info and follow and task is self.tasks.task
                    and task and task.handle is not None and not holding)
         output = 'none'
         if (allowed and command and
