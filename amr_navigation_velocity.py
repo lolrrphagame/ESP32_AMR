@@ -6,6 +6,7 @@ from pathlib import Path
 import json
 import time
 
+from amr_diagnostics import GateTrace, diagnostic_hook, optional_log, task_identity
 from amr_ground_protocol import (AuthorityError, CLOCK_OFFSET_NS, DDSStamp,
                                  BRIDGE_STATUS_MAX_AGE_NS, DEADMAN_NS, NS, STATUS_TOPIC,
                                  command_qos, metadata_executor, status_qos, token_valid)
@@ -83,6 +84,8 @@ class NavigationVelocity:
         from tf2_ros import Buffer, TransformListener
 
         self.node = node
+        self.diag = optional_log(SOURCE_NODE)
+        self.trace = GateTrace(self.diag) if self.diag else None
         self.reader = VelocityReader(reader_node, Twist, CONTROLLER_TOPIC, library)
         self.publisher = node.create_publisher(TwistStamped, MOTOR_TOPIC, command_qos())
         self.readiness = node.create_publisher(String, NAVIGATION_STATE, qos_profile_action_status_default)
@@ -91,7 +94,10 @@ class NavigationVelocity:
         # sweep can make the layer look current. Verify acquisition here.
         self.scan_stamp = 0
         self.scan_usable = False
-        node.create_subscription(LaserScan, '/scan', self.scan, qos_profile_sensor_data)
+        if self.trace:
+            executor.subscribe(node, LaserScan, '/scan', self.scan, qos_profile_sensor_data)
+        else:
+            node.create_subscription(LaserScan, '/scan', self.scan, qos_profile_sensor_data)
         # Require one native layer update after a safety hold, without an
         # independent watchdog on periodic costmap publications.
         executor.subscribe(node, PolygonStamped, '/local_costmap/published_footprint',
@@ -106,7 +112,8 @@ class NavigationVelocity:
         self.map_name = map_path.stem if map_path else None
         self.map_id = sha256(str(map_path).encode()).hexdigest() if map_path else None
         self.legacy_home_map = map_path == (Path.home() / 'dev_ws/maps/amr_home_trial_01.yaml').resolve()
-        self.tasks = NavigationTasks(node, executor, web_only=self.web_only, rviz_owner=rviz_owner)
+        self.tasks = NavigationTasks(node, executor, web_only=self.web_only, rviz_owner=rviz_owner,
+                                     diagnostics=self.diag)
         self.path_type = RosPath
         self.path_task = None
         self.paths = {}
@@ -170,8 +177,11 @@ class NavigationVelocity:
                 and task.native_status in ('pending', 'accepted', 'executing', 'canceling')):
             for entry in self.status[name]:
                 if goal_id(entry.goal_info) == task.native_id:
+                    previous = task.native_status
                     task.native_status = {ACCEPTED: 'accepted', EXECUTING: 'executing',
                                           CANCELING: 'canceling'}[entry.status]
+                    if entry.status == EXECUTING and previous != task.native_status:
+                        self.tasks.observe(task, 'GOAL_EXECUTING')
 
     def clear_finished_paths(self):
         task = self.tasks.task
@@ -195,9 +205,15 @@ class NavigationVelocity:
         self.clear_finished_paths()
         self.paths[topic].publish(msg)
 
-    def scan(self, msg):
+    def scan(self, msg, metadata=None):
+        if self.trace:
+            start, wall = time.monotonic_ns(), time.time_ns()
         self.scan_stamp = stamp_ns(msg.header.stamp)
         self.scan_usable = usable_scan(msg)
+        if self.trace:
+            end = time.monotonic_ns()
+            self.trace.scan(msg, metadata, self.scan_stamp, self.scan_usable,
+                            wall, start, end, time.time_ns())
 
     def costmap_updated(self, _, metadata):
         source = metadata.get('source_timestamp', 0) if metadata else 0
@@ -281,13 +297,33 @@ class NavigationVelocity:
         self.last_motion = source if any(components) else 0
 
     def tick(self):
+        if not self.trace:
+            return self.control_tick()
+        started = time.monotonic_ns()
+        self.tick_snapshot = None
+        self.control_tick()
+        if self.tick_snapshot:
+            snapshot, command = self.tick_snapshot
+            self.trace.tick(snapshot, command, started)
+
+    @diagnostic_hook
+    def observe_gate(self, task, sample, rejection, command_wall, snapshot):
+        self.tick_snapshot = (
+            dict(snapshot, **(task_identity(task) if task else
+                             dict(task_id=None, native_goal_id=None, phase=None))),
+            self.trace.command(sample, rejection, command_wall),
+        )
+
+    def control_tick(self):
         wall, now = time.time_ns(), time.monotonic()
+        graph_started = time.monotonic_ns() if self.trace else 0
         bridge_writer = endpoint(self.node, STATUS_TOPIC, BRIDGE_NODE)
         self.bridge_discovered = bridge_writer is not None
         bridge_conflict = bridge_writer is None and bool(self.node.get_publishers_info_by_topic(STATUS_TOPIC))
         if bridge_writer is None and not bridge_conflict:
             bridge_writer = self.bridge_writer
         controller = self.reader.local_writer('controller_server', self.controller)
+        graph_ms = (time.monotonic_ns() - graph_started) / 1e6 if self.trace else None
         writer_changed = ((bridge_writer is not None and self.bridge_writer not in (None, bridge_writer))
                           or (controller is not None and self.controller not in (None, controller)))
         self.bridge_writer = bridge_writer or self.bridge_writer
@@ -361,16 +397,22 @@ class NavigationVelocity:
         last_command = self.last_controller_stamp
         sample = self.reader.read()
         command = None
+        rejection = 'unexpected_writer' if self.trace and sample and sample.gid != controller else None
+        command_wall = wall
         if sample and sample.gid == controller:
             try:
-                stamp = DDSStamp.read(sample.info, time.time_ns())
+                command_wall = time.time_ns()
+                stamp = DDSStamp.read(sample.info, command_wall)
                 wheel_targets(sample.components)
-            except (AuthorityError, ValueError):
-                pass
+            except (AuthorityError, ValueError) as exc:
+                if self.trace:
+                    rejection = f'{type(exc).__name__}: {exc}'
             else:
                 if stamp.source > last_command:
                     self.last_controller_stamp = stamp.source
                     command = sample.components, stamp.source
+                elif self.trace:
+                    rejection = 'non_advancing_timestamp'
 
         healthy = nav_ok and bridge_ok and not stationary and not fault and not forbidden and scan_ok and localized
         safety_event = (writer_changed or session_changed or bridge_conflict or (bridge_live and session is None)
@@ -398,13 +440,16 @@ class NavigationVelocity:
         holding = task is not None and task.phase != 'running'
         allowed = (healthy and not safety_event and not command_expired and info and follow and task is self.tasks.task
                    and task and task.handle is not None and not holding)
+        output = 'none'
         if (allowed and command and
                 command[1] > max(stamp_ns(info.stamp), stamp_ns(follow.stamp), task.dispatch_ns, task.command_after_ns)):
             self.send(*command)
+            output = 'forwarded_nonzero' if any(command[0]) else 'forwarded_nav2_zero'
         elif not allowed or not self.last_motion:
             # A zero is local safety output. Moving samples always keep the controller's DDS stamp.
             if self.last_motion or wall - self.last_publish >= 50_000_000:
                 self.send(ZERO_TWIST, time.time_ns())
+                output = 'gate_zero'
 
         self.clear_finished_paths()
         idle = (not any(active.values()) and self.tasks.task is None and settled
@@ -426,6 +471,58 @@ class NavigationVelocity:
                                (self.last_reason or '').split(' age_ms=')[0]):
             print(reason, flush=True)
         self.last_reason = reason
+        if self.trace:
+            conditions = dict(
+                healthy=healthy, safety_event=safety_event, allowed=allowed, scan_ok=scan_ok,
+                bridge_ok=bridge_ok, nav_ok=nav_ok, localized=localized,
+                command_expired=command_expired, writer_changed=writer_changed,
+                session_changed=session_changed, supervision_lost=supervision_lost,
+                forbidden=forbidden, holding=holding, settled=settled,
+            )
+            scan_state = (
+                'missing_scan' if not self.trace.scan_seen else
+                'invalid_scan' if not self.scan_usable or self.scan_stamp <= 0 else
+                'scan_timestamp_ahead' if scan_age < -CLOCK_OFFSET_NS else
+                'stale_scan_header' if not scan_ok else 'fresh'
+            )
+            causes = [name for name, failed in (
+                (scan_state, not scan_ok),
+                ('localization_unavailable', not localized),
+                ('nav2_lifecycle_unavailable', any(self.lifecycle.get(n) != self.active_state
+                                                  for n in self.lifecycle_clients)),
+                ('controller_unavailable', controller is None),
+                ('bridge_status_stale', not bridge_ok and not bridge_live),
+                ('bridge_unauthorized', not bridge_ok and bridge_live),
+                ('stationary_only', stationary), ('bridge_fault', fault),
+                ('writer_changed', writer_changed), ('session_changed', session_changed),
+                ('bridge_writer_conflict', bridge_conflict),
+                ('bridge_session_unverified', bridge_live and session is None),
+                ('supervision_lost', supervision_lost), ('forbidden_goal', forbidden),
+                ('bridge_revoke', command_expired), ('native_goal_not_ready', not info),
+                ('follow_path_not_ready', not follow), ('task_holding', holding),
+                ('task_handle_not_ready', task and task.handle is None),
+            ) if failed]
+            command_state = (
+                'missing_new_sample' if sample is None else
+                'rejected_sample' if command is None else
+                'valid_nonzero_blocked' if any(command[0]) and not allowed else
+                'valid_nonzero_before_action' if any(command[0]) and output != 'forwarded_nonzero' else
+                'valid_nonzero' if any(command[0]) else 'nav2_zero'
+            )
+            self.observe_gate(task, sample, rejection, command_wall, dict(
+                **{key: bool(value) for key, value in conditions.items()},
+                decision='ALLOW' if allowed else 'BLOCK', output=output, reason=reason,
+                causes=causes, command_state=command_state, scan_state=scan_state,
+                scan_header_age_ms=scan_age / 1e6 if self.scan_stamp else None,
+                controller_available=controller is not None, lifecycle=dict(self.lifecycle),
+                bridge_status_age_ms=bridge_age / 1e6 if bridge_stamp else None,
+                bridge_status_fresh=bridge_live, session_verified=session is not None,
+                session_continuity=task_continuity, bridge_session=frame, bridge_boot_id=boot,
+                local_costmap_footprint_source_ns=self.local_costmap_stamp or None,
+                native_status=task.native_status if task else None,
+                follow_path_status=[entry.status for entry in active[FOLLOW_PATH]],
+                controller_sample_fresh=command is not None, graph_inspection_ms=graph_ms,
+            ))
         if now - self.last_status_publish < .10 and self.last_readiness == readiness:
             return
         self.last_status_publish = now
@@ -454,16 +551,19 @@ def run(library, web_only, stationary_only, rviz_owner, map_file, start_nav2):
     node = rclpy.create_node(SOURCE_NODE)
     reader = rclpy.create_node('amr_controller_velocity_reader')
     executor = metadata_executor()
+    gate = None
     try:
-        NavigationVelocity(node, reader, executor, library, web_only=web_only,
-                           stationary_only=stationary_only, rviz_owner=rviz_owner, map_file=map_file,
-                           start_nav2=start_nav2)
+        gate = NavigationVelocity(node, reader, executor, library, web_only=web_only,
+                                  stationary_only=stationary_only, rviz_owner=rviz_owner, map_file=map_file,
+                                  start_nav2=start_nav2)
         executor.add_node(node)
         executor.spin()
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
         executor.shutdown()
+        if gate and gate.diag:
+            gate.diag.close()
         reader.destroy_node()
         node.destroy_node()
         rclpy.try_shutdown()

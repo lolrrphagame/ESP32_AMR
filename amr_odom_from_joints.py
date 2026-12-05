@@ -10,6 +10,7 @@ import time
 import rclpy
 
 from amr_ground_protocol import NS, joint_state_qos, metadata_executor
+from amr_diagnostics import dds_timing, emit_best_effort, optional_log
 
 from rclpy.node import Node
 from rclpy.executors import ExternalShutdownException
@@ -32,6 +33,8 @@ class WheelOdom(Node):
         self.prev = None
         self.previous_sample_ns = 0
         self.last_report = 0.
+        self.diag = optional_log(self.get_name())
+        self.last_callback_monotonic_ns = 0
 
         self.pub = self.create_publisher(
             Odometry, '/odom', 10
@@ -51,6 +54,23 @@ class WheelOdom(Node):
         )
 
     def callback(self, msg, metadata):
+        common = {}
+        if self.diag:
+            callback_start_mono, callback_start_wall = time.monotonic_ns(), time.time_ns()
+            timing = dds_timing(metadata, callback_start_wall)
+            header_stamp_ns = msg.header.stamp.sec * NS + msg.header.stamp.nanosec
+            callback_interval_ms = ((callback_start_mono - self.last_callback_monotonic_ns) / 1e6
+                                    if self.last_callback_monotonic_ns else None)
+            self.last_callback_monotonic_ns = callback_start_mono
+            common = dict(**timing, encoder_measurement_timestamp_ns=None,
+                          joint_state_header_timestamp_ns=header_stamp_ns,
+                          encoder_measurement_timestamp_available=False,
+                          encoder_timestamp_semantics=(
+                              'Pi Q-response parse time copied into JointState header; firmware has no sample timestamp'),
+                          joint_callback_start_wall_ns=callback_start_wall,
+                          joint_callback_start_monotonic_ns=callback_start_mono,
+                          joint_callback_interval_ms=callback_interval_ms,
+                          joint_names=list(msg.name), process_instance=self.diag.instance)
         try:
             li = msg.name.index('left_wheel_joint')
             ri = msg.name.index('right_wheel_joint')
@@ -60,9 +80,16 @@ class WheelOdom(Node):
             self.get_logger().warning(
                 'Invalid wheel joint data'
             )
+            self.log_sample('odometry_sample', **common, outcome='dropped',
+                            cause_code='INVALID_ENCODER_FEEDBACK',
+                            rejection_reason='missing or malformed wheel joint positions')
             return
 
         if not (math.isfinite(left) and math.isfinite(right)):
+            self.log_sample('odometry_sample', **common, outcome='dropped',
+                            cause_code='INVALID_ENCODER_FEEDBACK',
+                            left_position_rad=left, right_position_rad=right,
+                            rejection_reason='non-finite encoder position')
             return
 
         # Carry the encoder measurement time through odom and TF, including
@@ -90,6 +117,14 @@ class WheelOdom(Node):
         if self.prev is None:
             self.prev = (left, right, t)
             self.publish(stamp, 0.0, 0.0)
+            if self.diag:
+                self.log_sample('odometry_sample', **common, outcome='baseline',
+                                cause_code='INITIAL_ENCODER_BASELINE', left_position_rad=left,
+                                right_position_rad=right, encoder_rebaseline=True,
+                                zero_velocity_reason='initial baseline; no interval to integrate',
+                                odometry_integration_dt_s=None,
+                                odometry_publish_timestamp_ns=self.last_publish_metrics['odom_wall_ns'],
+                                tf_publish_timestamp_ns=self.last_publish_metrics['tf_wall_ns'])
             return
 
         pl, pr, pt = self.prev
@@ -99,6 +134,13 @@ class WheelOdom(Node):
         dr_rad = right - pr
 
         if dt <= 0.0:
+            cause = 'DUPLICATE_JOINT_SAMPLE' if dt == 0.0 else 'OUT_OF_ORDER_JOINT_SAMPLE'
+            if self.diag:
+                self.log_sample('odometry_sample', **common, outcome='dropped', cause_code=cause,
+                                left_position_rad=left, right_position_rad=right,
+                                encoder_position_delta_rad=[dl_rad, dr_rad],
+                                odometry_integration_dt_s=dt,
+                                rejection_reason='sample timestamp did not advance from integration baseline')
             return
         self.prev = (left, right, t)
 
@@ -110,6 +152,15 @@ class WheelOdom(Node):
                 'Sample gap/reset: re-baselining encoders'
             )
             self.publish(stamp, 0.0, 0.0)
+            cause = 'ENCODER_GAP' if dt > 1.0 else 'ENCODER_REBASELINE_LARGE_DELTA'
+            if self.diag:
+                self.log_sample('odometry_sample', **common, outcome='rebaselined', cause_code=cause,
+                                left_position_rad=left, right_position_rad=right,
+                                encoder_position_delta_rad=[dl_rad, dr_rad],
+                                odometry_integration_dt_s=dt, encoder_rebaseline=True,
+                                zero_velocity_reason='sample gap or encoder delta rejected',
+                                odometry_publish_timestamp_ns=self.last_publish_metrics['odom_wall_ns'],
+                                tf_publish_timestamp_ns=self.last_publish_metrics['tf_wall_ns'])
             return
 
         dl = dl_rad * RADIUS
@@ -129,7 +180,28 @@ class WheelOdom(Node):
             math.cos(self.yaw)
         )
 
-        self.publish(stamp, ds / dt, dtheta / dt)
+        linear, angular = ds / dt, dtheta / dt
+        self.publish(stamp, linear, angular)
+        if self.diag:
+            self.log_sample('odometry_sample', **common, outcome='integrated', cause_code='ODOMETRY_INTEGRATED',
+                            left_position_rad=left, right_position_rad=right,
+                            encoder_position_delta_rad=[dl_rad, dr_rad],
+                            odometry_integration_dt_s=dt, delta_distance_m=ds,
+                            delta_heading_rad=dtheta, linear_velocity_mps=linear,
+                            angular_velocity_rps=angular, encoder_rebaseline=False,
+                            odometry_publish_timestamp_ns=self.last_publish_metrics['odom_wall_ns'],
+                            tf_publish_timestamp_ns=self.last_publish_metrics['tf_wall_ns'])
+
+    def log_sample(self, event, **fields):
+        if self.diag is None:
+            return
+        fields.setdefault('joint_callback_end_wall_ns', time.time_ns())
+        fields.setdefault('joint_callback_end_monotonic_ns', time.monotonic_ns())
+        start = fields.get('joint_callback_start_monotonic_ns')
+        end = fields['joint_callback_end_monotonic_ns']
+        if start is not None:
+            fields['odometry_callback_duration_ms'] = (end - start) / 1e6
+        emit_best_effort(self.diag, event, **fields)
 
     def publish(self, stamp, linear, angular):
         z = math.sin(self.yaw / 2.0)
@@ -159,7 +231,11 @@ class WheelOdom(Node):
         ):
             odom.twist.covariance[i * 6 + i] = v
 
+        odom_start = time.monotonic_ns() if self.diag else None
         self.pub.publish(odom)
+        if self.diag:
+            odom_end = time.monotonic_ns()
+            odom_wall = time.time_ns()
 
         tf = TransformStamped()
         tf.header.stamp = stamp
@@ -171,7 +247,26 @@ class WheelOdom(Node):
         tf.transform.rotation.z = z
         tf.transform.rotation.w = w
 
+        tf_start = time.monotonic_ns() if self.diag else None
         self.tf_pub.sendTransform(tf)
+        if self.diag:
+            tf_end = time.monotonic_ns()
+            tf_wall = time.time_ns()
+            self.last_publish_metrics = dict(odom_wall_ns=odom_wall, tf_wall_ns=tf_wall,
+                                             odometry_publish_duration_ms=(odom_end - odom_start) / 1e6,
+                                             tf_publish_duration_ms=(tf_end - tf_start) / 1e6)
+            emit_best_effort(
+                self.diag, 'odometry_published', encoder_measurement_timestamp_ns=None,
+                joint_state_header_timestamp_ns=stamp.sec * NS + stamp.nanosec,
+                encoder_measurement_timestamp_available=False,
+                encoder_timestamp_semantics=(
+                    'Pi Q-response parse time copied into JointState header; firmware has no sample timestamp'),
+                odometry_publish_timestamp_ns=odom_wall,
+                tf_publish_timestamp_ns=tf_wall,
+                odometry_publish_duration_ms=self.last_publish_metrics['odometry_publish_duration_ms'],
+                tf_publish_duration_ms=self.last_publish_metrics['tf_publish_duration_ms'],
+                linear_velocity_mps=linear, angular_velocity_rps=angular,
+                process_instance=self.diag.instance)
 
 
 def main():
@@ -186,6 +281,8 @@ def main():
         pass
     finally:
         executor.shutdown()
+        if node.diag:
+            node.diag.close()
         node.destroy_node()
         rclpy.try_shutdown()
 

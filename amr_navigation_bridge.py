@@ -8,22 +8,136 @@ import signal
 import time
 
 from amr_ground_protocol import (AuthorityError, CLOCK_OFFSET_NS, DDSStamp,
-                                 DEADMAN_NS, NS, STATUS_TOPIC, joint_state_qos, status_qos)
+                                 DEADMAN_NS, NS, STATUS_TOPIC, joint_state_qos,
+                                 status_qos)
+from amr_diagnostics import dds_timing, emit_best_effort, optional_log
 from amr_manual_safety import SCAN_MAX_AGE_NS, safe_directions, scan_stamp
 from amr_manual_velocity import MANUAL_NODE, MANUAL_TOPIC, manual_press
 from amr_navigation_link import (ANGULAR_SPEEDS, BRIDGE_NODE, COMMAND_FRAME, LINEAR_SPEEDS, MOTOR_TOPIC, SOURCE_NODE,
-                                 EstopContact, VelocityReader, endpoint)
+                                 EstopContact, VelocityReader, endpoint, usable_scan)
 from amr_ros2_bridge_v3 import CPR, DEADMAN_S, LOOP_PERIOD_S, MIN_ACTIVE_RPM, ProtocolError, State, directions
 from amr_ros2_bridge_v3_1 import exclusive_uart
 from amr_ros2_bridge_v3_2 import ACTIVE
 from amr_ros2_bridge_v3_3 import BridgeV33
 
 
+class DiagnosticUart:
+    """Observe the transactions the bridge already issues; never add UART I/O."""
+
+    def __init__(self, uart, bridge):
+        self._uart, self._bridge = uart, bridge
+
+    def __getattr__(self, name):
+        return getattr(self._uart, name)
+
+    def exchange(self, command, expected, **kwargs):
+        start_mono, start_wall = time.monotonic_ns(), time.time_ns()
+        try:
+            reply = self._uart.exchange(command, expected, **kwargs)
+        except Exception as exc:
+            end_mono, end_wall = time.monotonic_ns(), time.time_ns()
+            self._bridge.uart_event(
+                'uart_transaction', command_type=command.split(' ', 1)[0],
+                transaction_started_wall_ns=start_wall, transaction_ended_wall_ns=end_wall,
+                transaction_started_monotonic_ns=start_mono,
+                transaction_ended_monotonic_ns=end_mono,
+                uart_round_trip_ms=(end_mono - start_mono) / 1e6,
+                response_valid=False, timeout='timeout' in str(exc).lower(),
+                error_type=type(exc).__name__, error=str(exc)[:240])
+            raise
+        end_mono, end_wall = time.monotonic_ns(), time.time_ns()
+        wire = command.split()
+        sent_rpm = None
+        if wire and wire[0] == 'V' and len(wire) == 3:
+            try:
+                sent_rpm = [float(wire[1]), float(wire[2])]
+            except ValueError:
+                pass
+        self._bridge.uart_event(
+            'uart_transaction', command_type=wire[0] if wire else 'unknown',
+            transaction_started_wall_ns=start_wall, transaction_ended_wall_ns=end_wall,
+            transaction_started_monotonic_ns=start_mono,
+            transaction_ended_monotonic_ns=end_mono,
+            uart_round_trip_ms=(end_mono - start_mono) / 1e6,
+            response_valid=True, timeout=False, sent_wheel_rpm=sent_rpm)
+        return reply
+
+
+def log_loop_overrun(diagnostics, *, duration_ms, period_ms, overrun_count, **metrics):
+    """Record an overrun with the component measurements from that same loop."""
+    if duration_ms <= period_ms:
+        return False
+    emit_best_effort(diagnostics, 'control_loop_overrun', severity='WARNING',
+                     loop_duration_ms=duration_ms, expected_period_ms=period_ms,
+                     overrun_count=overrun_count, **metrics)
+    return True
+
+
+def bridge_tick_fields(bridge, loop_metrics, overrun_count):
+    """Combine periodic loop metrics with the latest command context safely."""
+    fields = dict(bridge.diag_context())
+    fields.update(
+        loop_interval_ms=bridge.loop_interval_ms,
+        loop_duration_ms=bridge.loop_duration_ms,
+        command_read_ms=loop_metrics['command_read_ms'],
+        graph_inspection_ms=loop_metrics['graph_inspection_ms'],
+        uart_query_ms=bridge.uart_query_ms,
+        uart_velocity_ms=bridge.uart_velocity_ms,
+        command_dds_timestamp_delta_ms=bridge.command_dds_ms,
+        command_to_uart_source_age_unverified_ms=bridge.command_to_uart_ms,
+        joint_gap_ms=bridge.joint_gap_ms,
+        joint_publish_ms=getattr(bridge, 'joint_publish_ms', None),
+        status_publish_ms=bridge.status_publish_ms,
+        overrun_count=overrun_count,
+    )
+    return fields
+
+
+class PiScanObserver:
+    """Passive Pi-local scan timing; it never republishes or feeds a decision."""
+
+    def __init__(self, diagnostics):
+        self.diag = diagnostics
+        self.last_scan_ns = 0
+
+    def observe(self, message, metadata=None):
+        if self.diag is None:
+            return
+        started_mono, started_wall = time.monotonic_ns(), time.time_ns()
+        header = message.header.stamp.sec * NS + message.header.stamp.nanosec
+        valid = usable_scan(message)
+        ended_mono, ended_wall = time.monotonic_ns(), time.time_ns()
+        timing = dds_timing(metadata, started_wall, offset_bounds_ns=(0, 0))
+        emit_best_effort(
+            self.diag, 'pi_scan_sample', **timing, header_stamp_ns=header,
+            scan_header_age_ms=(started_wall - header) / 1e6 if header else None,
+            publisher_minus_header_ms=(timing['source_timestamp_ns'] - header) / 1e6
+            if timing['source_timestamp_ns'] and header else None,
+            callback_start_wall_ns=started_wall, callback_end_wall_ns=ended_wall,
+            callback_start_monotonic_ns=started_mono,
+            callback_end_monotonic_ns=ended_mono,
+            callback_duration_ms=(ended_mono - started_mono) / 1e6,
+            scan_interval_ms=((started_mono - self.last_scan_ns) / 1e6
+                              if self.last_scan_ns else None),
+            scan_time=message.scan_time, frame_id=message.header.frame_id,
+            range_count=len(message.ranges), valid=valid, missing_samples=None)
+        self.last_scan_ns = started_mono
+
+
+def optional_scan_observer(diagnostics):
+    """Do not construct the passive observer unless tracing is enabled."""
+    return PiScanObserver(diagnostics) if diagnostics is not None else None
+
+
 class ContinuousBridge(BridgeV33):
     """Share UART exchange, encoder checks, measured STOP and the RPM ramp."""
 
-    def __init__(self, uart, *, source, stationary_only=False, estop=None, **kwargs):
-        super().__init__(uart, commissioning=None if stationary_only else 'ground',
+    def __init__(self, uart, *, source, stationary_only=False, estop=None, diagnostics=None, **kwargs):
+        self.diag = diagnostics
+        self.diag_node = 'amr_navigation_bridge'
+        self.stop_started_ns = None
+        traced_uart = DiagnosticUart(uart, self) if diagnostics else uart
+        super().__init__(traced_uart, commissioning=None if stationary_only else 'ground',
                          source=None if stationary_only else source, **kwargs)
         self.stationary_only = stationary_only
         self.estop = estop
@@ -32,20 +146,167 @@ class ContinuousBridge(BridgeV33):
         self.last_loop_started = None
         self.last_joint_ns = 0
 
+    def diag_context(self):
+        feedback = getattr(self, 'feedback', None)
+        result = dict(process_instance=getattr(self.diag, 'instance', None),
+                      bridge_session=getattr(self, 'command_frame', None),
+                      firmware_boot_id=getattr(feedback, 'boot', None),
+                      bridge_state=getattr(getattr(self, 'state', None), 'value', None),
+                      low_speed_inhibited=getattr(self, 'low_inhibited', None),
+                      requested_wheel_rpm=getattr(self, 'requested', None),
+                      limited_wheel_rpm=getattr(self, 'limited', None),
+                      sent_wheel_rpm=getattr(self, 'sent', None),
+                      measured_wheel_rpm=getattr(feedback, 'measured', None))
+        result.update(getattr(self, 'last_command_details', {}))
+        return result
+
+    def diag_event(self, event, *, severity='INFO', **fields):
+        if self.diag is None:
+            return False
+        context = self.diag_context()
+        context.update(fields)
+        emit_best_effort(self.diag, event, severity=severity, **context)
+
+    def uart_event(self, event, *, severity='INFO', **fields):
+        self.diag_event(event, severity=severity, cause_code=self.stop_reason, **fields)
+
     def check_session(self):
         # Motion here is governed by the per-command watchdog.
         pass
 
     def query(self):
         start = self.now()
+        started_ns = time.monotonic_ns() if self.diag else 0
         try:
-            return super().query()
+            try:
+                feedback = super().query()
+            except Exception as exc:
+                if self.diag:
+                    self.diag_event('uart_response_invalid', severity='ERROR', command_type='Q',
+                                    response_valid=False, protocol_error=True,
+                                    error_type=type(exc).__name__, error=str(exc)[:240])
+                raise
+            if self.diag:
+                self.feedback_received_wall_ns = time.time_ns()
+                self.feedback_received_monotonic_ns = time.monotonic_ns()
+                self.uart_event('encoder_feedback', encoder_measurement_timestamp_ns=None,
+                                pi_encoder_query_response_timestamp_ns=self.feedback_stamp_ns,
+                                encoder_measurement_timestamp_available=False,
+                                encoder_timestamp_semantics='Pi receive/parse time of Q response; firmware has no timestamp',
+                                encoder_feedback_received_wall_ns=self.feedback_received_wall_ns,
+                                encoder_feedback_received_monotonic_ns=self.feedback_received_monotonic_ns,
+                                measured_wheel_rpm=feedback.measured, encoder_ticks=feedback.ticks,
+                                encoder_valid=self.encoder_valid, encoder_fault=self.encoder_invalid_reason,
+                                firmware_fault=feedback.fault, firmware_fault_reason=feedback.reason)
+            return feedback
         finally:
             self.uart_query_ms = (self.now() - start) * 1000
+            if self.diag:
+                self.uart_query_duration_ns = time.monotonic_ns() - started_ns
+
+    def read_uart_diag(self):
+        try:
+            return super().read_uart_diag()
+        except Exception as exc:
+            if self.diag:
+                self.diag_event('uart_response_invalid', severity='ERROR', command_type='UART_DIAG',
+                                response_valid=False, protocol_error=True,
+                                error_type=type(exc).__name__, error=str(exc)[:240])
+            raise
+
+    def verify_stop(self):
+        if not self.diag:
+            return super().verify_stop()
+        started = time.monotonic_ns()
+        cause = getattr(self, 'fault_reason', None) or self.stop_reason
+        try:
+            result = super().verify_stop()
+        except Exception as exc:
+            self.diag_event('uart_stop_verification', severity='ERROR', cause_code=cause,
+                            stop_acknowledged=False, response_valid=False,
+                            error_type=type(exc).__name__, error=str(exc)[:240],
+                            uart_stop_sequence_duration_ms=(time.monotonic_ns() - started) / 1e6)
+            raise
+        feedback = getattr(self, 'feedback', None)
+        self.diag_event('uart_stop_verification', cause_code=cause,
+                        stop_acknowledged=True, response_valid=True,
+                        firmware_stationary=(feedback.stationary if feedback else None),
+                        firmware_armed=(feedback.armed if feedback else None),
+                        firmware_running=(feedback.running if feedback else None),
+                        measured_wheel_rpm=(feedback.measured if feedback else None),
+                        uart_stop_sequence_duration_ms=(time.monotonic_ns() - started) / 1e6)
+        return result
 
     def latch(self, reason):
-        super().latch(reason)
+        previous = getattr(getattr(self, 'state', None), 'value', None)
+        if previous != State.FAULT_LATCHED.value and self.diag:
+            started_ns = time.monotonic_ns()
+            self.diag_event('bridge_fault_latched', severity='ERROR',
+                            cause_code=self.cause_code(reason), reason=reason,
+                            state_before=previous, state_after=State.FAULT_LATCHED.value)
+            super().latch(reason)
+            feedback = getattr(self, 'feedback', None)
+            self.diag_event('fault_stop_attempt', severity='WARNING',
+                            cause_code=self.cause_code(reason),
+                            last_feedback_stationary=(feedback.stationary if feedback else None),
+                            fault_stop_sequence_duration_ms=(time.monotonic_ns() - started_ns) / 1e6)
+        else:
+            super().latch(reason)
         self.command_at = None
+
+    @staticmethod
+    def cause_code(reason):
+        value = str(reason).lower()
+        if 'encoder' in value or 'counter' in value or 'continuity' in value:
+            return 'ENCODER_CONTINUITY_FAULT'
+        if 'uart' in value or 'serial' in value or 'timeout' in value or 'protocol' in value:
+            return 'UART_FAULT'
+        if 'firmware' in value or 'fault' in value:
+            return 'FIRMWARE_FAULT'
+        return 'BRIDGE_FAULT'
+
+    def begin_stop(self, reason='PREFLIGHT'):
+        previous = getattr(getattr(self, 'state', None), 'value', None) if self.diag else None
+        starting = self.diag and previous != State.STOPPING.value
+        if starting:
+            now = time.monotonic_ns()
+            self.stop_started_ns = now
+            self.diag_event('stop_begin', severity='WARNING', cause_code=reason,
+                            state_before=previous, state_after=State.STOPPING.value,
+                            command_age_ms=((self.now() - self.command_at) * 1000
+                                            if self.command_at is not None else None),
+                            requested_body=getattr(self, 'requested_body', None),
+                            measured_wheel_rpm=(self.feedback.measured if self.feedback else None),
+                            command_source_timestamp_ns=getattr(self, 'command_stamp_ns', None))
+        super().begin_stop(reason)
+
+    def settle(self):
+        previous = getattr(getattr(self, 'state', None), 'value', None) if self.diag else None
+        super().settle()
+        current = getattr(getattr(self, 'state', None), 'value', None) if self.diag else None
+        if self.diag and previous == State.STOPPING.value and current == State.READY.value:
+            started = self.stop_started_ns
+            self.diag_event('measured_stop_verified', cause_code=self.stop_reason,
+                            state_before=previous, state_after=current,
+                            stop_verification_duration_ms=((time.monotonic_ns() - started) / 1e6
+                                                           if started is not None else None),
+                            measured_wheel_rpm=(self.feedback.measured if self.feedback else None),
+                            encoder_ticks=(self.feedback.ticks if self.feedback else None))
+            self.stop_started_ns = None
+
+    def shutdown(self, *, stationary=False):
+        previous = getattr(getattr(self, 'state', None), 'value', None) if self.diag else None
+        if self.diag:
+            self.diag_event('bridge_shutdown_begin', severity='WARNING', cause_code='SHUTDOWN',
+                            state_before=previous)
+            started = time.monotonic_ns()
+        result = super().shutdown(stationary=stationary)
+        if self.diag:
+            self.diag_event('bridge_shutdown_complete', severity='INFO' if result else 'ERROR',
+                            cause_code='SHUTDOWN', stop_verified=bool(result),
+                            duration_ms=(time.monotonic_ns() - started) / 1e6,
+                            state_after=getattr(getattr(self, 'state', None), 'value', None))
+        return result
 
     def check_estop(self):
         if self.estop is not None and not self.estop.healthy():
@@ -115,11 +376,18 @@ class NavigationBridge(ContinuousBridge):
         self.last_revoke_reason = None
         self.last_revoke_ns = 0
         self.command_dds_ms = self.command_to_uart_ms = self.uart_velocity_ms = None
+        self.last_command_details = {}
+        self.previous_command_stamp_ns = 0
 
     def interrupt(self, reason):
         self.link_until = 0.
         self.low_inhibited = False
         moving = self.command_at is not None or self.state in ACTIVE
+        if self.diag:
+            self.diag_event('command_link_interrupted', severity='WARNING', cause_code=reason,
+                            moving=moving, state_before=self.state.value,
+                            command_age_ms=(self.now() - self.command_at) * 1000
+                            if self.command_at is not None else None)
         if moving or reason != 'NAVIGATION_COMMAND_EXPIRED':
             self.last_revoke_reason, self.last_revoke_ns = reason, self.wall_ns()
         if moving:
@@ -132,51 +400,128 @@ class NavigationBridge(ContinuousBridge):
 
     def update_writer(self, writer):
         if writer != self.writer:
+            previous = self.writer.hex() if self.diag and self.writer else None
             if self.writer is not None:
                 self.interrupt('NAVIGATION_WRITER_CHANGED')
             self.source_cutoff = self.wall_ns()
             self.writer = writer
+            if self.diag:
+                self.diag_event('navigation_writer_changed', severity='WARNING',
+                                cause_code='NAVIGATION_WRITER_CHANGED' if previous else 'WRITER_DISCOVERED',
+                                previous_publisher_gid=previous,
+                                publisher_gid=writer.hex() if writer else None,
+                                source_cutoff_timestamp_ns=self.source_cutoff)
+
+    def reject(self, sample, cause, reason, *, dds=None, processing_wall_ns=None,
+               error_type=None, **details):
+        if self.diag is None:
+            return
+        self.diag_event('navigation_command_rejected', severity='WARNING', cause_code=cause,
+                        command_accepted=False, rejection_reason=reason,
+                        publisher_gid=sample.gid.hex(),
+                        command_source_timestamp_ns=sample.stamp,
+                        dds_source_timestamp_ns=(dds.source if dds else None),
+                        dds_received_timestamp_ns=(dds.received if dds else None),
+                        pi_command_processing_timestamp_ns=processing_wall_ns,
+                        command_age_ms=((processing_wall_ns - sample.stamp) / 1e6
+                                        if processing_wall_ns else None),
+                        error_type=error_type, **details)
 
     def receive(self, sample):
         self.expire()
         if self.writer is None or sample.gid != self.writer:
+            self.reject(sample, 'WRONG_PUBLISHER', 'publisher GID not selected by bridge',
+                        selected_publisher_gid=self.writer.hex() if self.writer else None)
             return
         wall = self.wall_ns()
         try:
             dds = DDSStamp.read(sample.info, wall, remote=True)
-        except AuthorityError:
+        except AuthorityError as exc:
+            self.reject(sample, 'INVALID_DDS_TIMESTAMP', str(exc), processing_wall_ns=wall,
+                        error_type=type(exc).__name__,
+                        dds_metadata_available=isinstance(sample.info, dict))
             return
         age = wall - sample.stamp + CLOCK_OFFSET_NS
         expected_frame = self.command_frame if any(sample.components) else COMMAND_FRAME
-        if (sample.frame != expected_frame or not self.command_stamp_ns < sample.stamp <= dds.source
-                or not 0 <= age < DEADMAN_NS):
+        if sample.frame != expected_frame:
+            self.reject(sample, 'INVALID_SESSION', 'command frame/session mismatch', dds=dds,
+                        processing_wall_ns=wall, expected_frame=expected_frame,
+                        received_frame=sample.frame)
+            return
+        if sample.stamp <= self.command_stamp_ns:
+            self.reject(sample, 'DUPLICATE_OR_OUT_OF_ORDER', 'command source timestamp did not advance',
+                        dds=dds, processing_wall_ns=wall,
+                        previous_command_source_timestamp_ns=self.command_stamp_ns)
+            return
+        if sample.stamp > dds.source:
+            self.reject(sample, 'INVALID_DDS_TIMESTAMP', 'command source is newer than DDS source',
+                        dds=dds, processing_wall_ns=wall)
+            return
+        if not 0 <= age < DEADMAN_NS:
+            self.reject(sample, 'STALE_COMMAND', 'original command timestamp outside freshness window',
+                        dds=dds, processing_wall_ns=wall,
+                        configured_deadman_ms=DEADMAN_NS / 1e6)
             return
         try:
             requested, limited, body = self.limits.targets(sample.components)
-        except ValueError:
+        except ValueError as exc:
+            self.reject(sample, 'INVALID_NAVIGATION_COMMAND', str(exc), dds=dds,
+                        processing_wall_ns=wall, error_type=type(exc).__name__)
             self.interrupt('INVALID_NAVIGATION_COMMAND')
             return
         now = self.now()
+        processing_mono_ns = time.monotonic_ns() if self.diag else None
         self.command_stamp_ns = sample.stamp
         self.command_dds_ms = (dds.received - dds.source) / 1e6
         self.link_until = now + (DEADMAN_NS - age) / NS
+        if self.diag:
+            self.last_command_details = dict(
+                command_source_timestamp_ns=sample.stamp, dds_source_timestamp_ns=dds.source,
+                dds_received_timestamp_ns=dds.received,
+                pi_command_processing_timestamp_ns=wall,
+                pi_command_processing_monotonic_ns=processing_mono_ns,
+                command_age_ms=age / 1e6,
+                dds_timestamp_delta_unverified_ms=self.command_dds_ms,
+                publisher_gid=sample.gid.hex(), command_session=sample.frame,
+                requested_linear_mps=sample.components[0], requested_angular_rps=sample.components[5],
+                requested_wheel_rpm=requested, limited_wheel_rpm=limited,
+                command_accepted=True, rejection_reason=None,
+                cross_host_one_way_latency_ms=None,
+                clock_verification='unverified_for_one_way_latency')
         if not any(sample.components):
             self.zero_after_inhibit = True
             self.reentry = None
             self.requested, self.limited, self.limited_body = requested, limited, body
             self.requested_body = (0., 0.)
+            if self.diag:
+                self.diag_event('navigation_command_received', cause_code='NORMAL_ZERO',
+                                command_type='zero', command_interval_ms=(
+                                    (sample.stamp - self.previous_command_stamp_ns) / 1e6
+                                    if self.previous_command_stamp_ns else None))
+                self.previous_command_stamp_ns = sample.stamp
             if self.command_at is not None or self.state in ACTIVE:
                 self.begin_stop('NORMAL_ZERO')
             return
         if (self.stationary_only or self.state not in (*ACTIVE, State.READY)
                 or sample.stamp <= self.source_cutoff + CLOCK_OFFSET_NS
                 or self.state == State.READY and self.command_at is None and not self.stop_verified):
+            self.reject(sample, 'BRIDGE_NOT_READY', 'bridge does not currently admit nonzero command',
+                        dds=dds, processing_wall_ns=wall, bridge_state=self.state.value,
+                        stationary_only=self.stationary_only,
+                        stop_verified=self.stop_verified,
+                        source_cutoff_timestamp_ns=self.source_cutoff)
             return
         self.requested, self.limited, self.limited_body = requested, limited, body
         self.requested_body = (sample.components[0], sample.components[5])
         if any(raw and abs(rpm) < MIN_ACTIVE_RPM for raw, rpm in zip(requested, limited)):
             if not self.low_inhibited:
                 self.report(f'LOW_SPEED_INHIBITED body={body} limited_rpm={limited}')
+                if self.diag:
+                    self.diag_event('navigation_command_inhibited', severity='WARNING',
+                                    cause_code='LOW_SPEED_INHIBITED', command_type='nonzero',
+                                    command_accepted=False, rejection_reason='minimum active RPM not met',
+                                    requested_body=body, requested_wheel_rpm=requested,
+                                    limited_wheel_rpm=limited)
             self.low_inhibited = True
             self.zero_after_inhibit = False
             self.reentry = None
@@ -186,9 +531,20 @@ class NavigationBridge(ContinuousBridge):
         if self.low_inhibited and not self.readmit(sample.stamp):
             return
         if self.state in ACTIVE and directions(self.sent) != directions(limited):
+            if self.diag:
+                self.diag_event('navigation_command_inhibited', severity='WARNING',
+                                cause_code='DIRECTION_OR_DRIVEN_WHEEL_CHANGE',
+                                command_accepted=False, rejection_reason='direction change requires STOP',
+                                sent_wheel_rpm=self.sent, limited_wheel_rpm=limited)
             self.begin_stop('DIRECTION_OR_DRIVEN_WHEEL_CHANGE')
             return
         self.command_at = now - age / NS
+        if self.diag:
+            command_interval = ((sample.stamp - self.previous_command_stamp_ns) / 1e6
+                                if self.previous_command_stamp_ns else None)
+            self.diag_event('navigation_command_received', cause_code='COMMAND_ACCEPTED',
+                            command_type='nonzero', command_interval_ms=command_interval)
+            self.previous_command_stamp_ns = sample.stamp
 
     def send_velocity(self, starting):
         # Q and ARM_CONT are serial transactions. Take the depth-one sample again
@@ -203,6 +559,13 @@ class NavigationBridge(ContinuousBridge):
         if self.last_send != previous_send:
             self.command_to_uart_ms = command_age
             self.uart_velocity_ms = (self.now() - start) * 1000
+            if self.diag:
+                self.diag_event('navigation_command_sent', cause_code='COMMAND_SENT',
+                                command_to_uart_source_age_unverified_ms=self.command_to_uart_ms,
+                                uart_velocity_ms=self.uart_velocity_ms,
+                                sent_wheel_rpm=self.sent,
+                                command_source_timestamp_ns=self.command_stamp_ns,
+                                command_age_ms=command_age)
 
     def status(self):
         status = super().status()
@@ -381,6 +744,7 @@ def run(port, library, stationary_only, estop_gpio, manual=False, auto_resume=Fa
     signal.signal(signal.SIGINT, stop_requested)
     signal.signal(signal.SIGTERM, stop_requested)
     rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.NO)
+    diagnostics = optional_log('amr_navigation_bridge')
     executor = SingleThreadedExecutor()
     node = rclpy.create_node(BRIDGE_NODE)
     executor.add_node(node)
@@ -392,23 +756,39 @@ def run(port, library, stationary_only, estop_gpio, manual=False, auto_resume=Fa
         joint_pub = node.create_publisher(JointState, '/joint_states', joint_state_qos())
         status_pub = node.create_publisher(String, STATUS_TOPIC, status_qos(publisher=True))
         with exclusive_uart(port) as uart:
+            loop_metrics = dict(last_periodic_ns=0, overrun_count=0,
+                                graph_inspection_ms=None, command_read_ms=None)
+            scan_observer = optional_scan_observer(diagnostics)
+
+            def observe_scan(message, metadata=None):
+                scan_observer.observe(message, metadata)
+
             def read_command(*, check_writer=True):
+                started = time.monotonic_ns() if diagnostics else None
                 try:
                     if check_writer:
                         previous = None if manual else bridge.writer
+                        graph_started = time.monotonic_ns() if diagnostics else None
                         bridge.update_writer(endpoint(reader_node, topic, source, previous=previous))
+                        if diagnostics:
+                            loop_metrics['graph_inspection_ms'] = (time.monotonic_ns() - graph_started) / 1e6
                     sample = reader.read()
                     if sample:
                         bridge.receive(sample)
                 except (RuntimeError, OSError) as exc:
                     bridge.latch(str(exc))
+                finally:
+                    if diagnostics:
+                        loop_metrics['command_read_ms'] = (time.monotonic_ns() - started) / 1e6
             if manual:
                 bridge = ManualBridge(uart, stationary_only=stationary_only, estop=estop,
-                                      refresh_command=read_command)
+                                      diagnostics=diagnostics, refresh_command=read_command)
                 buffer = Buffer()
                 listener = TransformListener(buffer, node, spin_thread=False)
 
                 def read_scan(message):
+                    if diagnostics:
+                        observe_scan(message)
                     stamp = scan_stamp(message)
                     clear = set()
                     if 0 < stamp <= bridge.wall_ns():
@@ -423,8 +803,11 @@ def run(port, library, stationary_only, estop_gpio, manual=False, auto_resume=Fa
                 node.create_subscription(LaserScan, '/scan', read_scan, qos_profile_sensor_data)
             else:
                 bridge = NavigationBridge(uart, stationary_only=stationary_only, estop=estop,
+                                          diagnostics=diagnostics,
                                           auto_resume=auto_resume,
                                           refresh_command=lambda: read_command(check_writer=False))
+                if diagnostics:
+                    node.create_subscription(LaserScan, '/scan', observe_scan, qos_profile_sensor_data)
 
             def tick():
                 tick_started = time.monotonic()
@@ -445,9 +828,52 @@ def run(port, library, stationary_only, estop_gpio, manual=False, auto_resume=Fa
                     msg.name = ['left_wheel_joint', 'right_wheel_joint']
                     msg.position = [ticks * 2 * math.pi / CPR for ticks in feedback.ticks]
                     msg.velocity = [rpm * 2 * math.pi / 60 for rpm in feedback.measured]
+                    publish_started_ns = time.monotonic_ns() if diagnostics else None
                     joint_pub.publish(msg)
+                    if diagnostics:
+                        bridge.joint_publish_ms = (time.monotonic_ns() - publish_started_ns) / 1e6
+                        bridge.joint_publish_wall_ns = time.time_ns()
+                        emit_best_effort(diagnostics, 'joint_states_published',
+                                     encoder_measurement_timestamp_ns=None,
+                                     pi_encoder_query_response_timestamp_ns=stamp,
+                                     joint_state_header_timestamp_ns=stamp,
+                                     encoder_measurement_timestamp_available=False,
+                                     encoder_timestamp_semantics=(
+                                         'Pi receive/parse time of Q response; firmware has no timestamp'),
+                                     encoder_feedback_received_wall_ns=getattr(
+                                         bridge, 'feedback_received_wall_ns', None),
+                                     joint_state_publish_timestamp_ns=bridge.joint_publish_wall_ns,
+                                     joint_publish_duration_ms=bridge.joint_publish_ms,
+                                     encoder_ticks=feedback.ticks, measured_wheel_rpm=feedback.measured,
+                                     joint_positions_rad=msg.position, joint_velocities_rad_s=msg.velocity,
+                                     joint_gap_ms=bridge.joint_gap_ms, firmware_boot_id=feedback.boot,
+                                     process_instance=getattr(diagnostics, 'instance', None))
+                status_started_ns = time.monotonic_ns() if diagnostics else None
                 status_pub.publish(String(data=json.dumps(bridge.status(), allow_nan=False)))
+                if diagnostics:
+                    bridge.status_publish_ms = (time.monotonic_ns() - status_started_ns) / 1e6
+                    bridge.status_publish_wall_ns = time.time_ns()
                 bridge.loop_duration_ms = (time.monotonic() - tick_started) * 1000
+                if diagnostics and log_loop_overrun(
+                        diagnostics, duration_ms=bridge.loop_duration_ms,
+                        period_ms=LOOP_PERIOD_S * 1000,
+                        overrun_count=loop_metrics['overrun_count'] + 1,
+                        loop_interval_ms=bridge.loop_interval_ms,
+                        command_read_ms=loop_metrics['command_read_ms'],
+                        graph_inspection_ms=loop_metrics['graph_inspection_ms'],
+                        uart_query_ms=bridge.uart_query_ms,
+                        uart_velocity_ms=bridge.uart_velocity_ms,
+                        joint_publish_ms=getattr(bridge, 'joint_publish_ms', None),
+                        status_publish_ms=bridge.status_publish_ms,
+                        bridge_state=bridge.state.value,
+                        process_instance=getattr(diagnostics, 'instance', None)):
+                    loop_metrics['overrun_count'] += 1
+                now_ns = time.monotonic_ns() if diagnostics else 0
+                if diagnostics and now_ns - loop_metrics['last_periodic_ns'] >= 1_000_000_000:
+                    loop_metrics['last_periodic_ns'] = now_ns
+                    emit_best_effort(diagnostics, 'bridge_tick',
+                                     **bridge_tick_fields(bridge, loop_metrics,
+                                                          loop_metrics['overrun_count']))
 
             try:
                 bridge.start()
@@ -459,6 +885,8 @@ def run(port, library, stationary_only, estop_gpio, manual=False, auto_resume=Fa
                 stopped = bridge.shutdown(stationary=True)
             return int(not stopped)
     finally:
+        if diagnostics:
+            diagnostics.close()
         executor.shutdown()
         reader_node.destroy_node()
         node.destroy_node()

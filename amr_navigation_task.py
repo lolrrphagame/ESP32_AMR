@@ -5,6 +5,7 @@ from math import atan2
 import secrets
 import time
 
+from amr_diagnostics import diagnostic_hook, task_identity
 from amr_ground_protocol import AuthorityError, DDSStamp, NS, check_dds_publisher
 from amr_navigation_link import endpoint, is_web_goal, valid_pose, web_goal_lease, web_goal_owned
 
@@ -68,7 +69,7 @@ class Task:
 
 
 class NavigationTasks:
-    def __init__(self, node, executor, *, web_only, rviz_owner):
+    def __init__(self, node, executor, *, web_only, rviz_owner, diagnostics=None):
         from nav2_msgs.action import FollowWaypoints, NavigateThroughPoses, NavigateToPose
         from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
         from rclpy.task import Future
@@ -76,6 +77,9 @@ class NavigationTasks:
         from std_srvs.srv import Trigger
         from unique_identifier_msgs.msg import UUID
 
+        self.diag = diagnostics
+        self.hold_started_ns = self.stage_started_ns = None
+        self.recovery_stage = None
         self.node, self.web_only, self.rviz_owner = node, web_only, rviz_owner
         self.future, self.uuid = Future, UUID
         self.types = dict(zip(ROOTS, (NavigateToPose, NavigateThroughPoses, FollowWaypoints)))
@@ -112,8 +116,10 @@ class NavigationTasks:
                             rviz_writer=self.rviz_writer)
                 self.executions[bytes(handle.goal_id.uuid)] = task.done
                 handle.execute()
+                self.observe(task, 'GOAL_ACCEPTED')
                 if self.task is not None or not self.admit or not self.owner_live(task):
                     handle.abort()
+                    self.observe(task, 'GOAL_ABORTED', reason='Operator admission lost')
                     task.done.set_result(action_type.Result())
                     return
                 self.admit = False
@@ -131,6 +137,38 @@ class NavigationTasks:
             executor.subscribe(node, Empty, '/amr/rviz_heartbeat', self.heartbeat, 1)
         node.create_service(Trigger, '/amr/resume_navigation', self.resume)
         node.create_service(Trigger, '/amr/stop_navigation', self.stop)
+
+    @diagnostic_hook
+    def observe(self, task, event, **details):
+        self.diag.emit(event, **task_identity(task), **details)
+
+    @diagnostic_hook
+    def observe_stage(self, task, stage, reason=None):
+        if stage == self.recovery_stage:
+            return
+        now = time.monotonic_ns()
+        if self.recovery_stage:
+            self.observe(task, 'RECOVERY_STAGE_END', stage=self.recovery_stage,
+                         duration_ms=(now - self.stage_started_ns) / 1e6)
+        self.recovery_stage = stage
+        self.stage_started_ns = now if stage else None
+        if stage:
+            self.observe(task, stage, reason=reason)
+
+    @diagnostic_hook
+    def observe_hold(self, task, reason):
+        self.hold_started_ns = time.monotonic_ns()
+        self.observe(task, 'HOLD_ENTER', reason=reason,
+                     requires_confirmation=task.confirmation_required)
+
+    @diagnostic_hook
+    def observe_hold_exit(self, task, outcome):
+        if self.hold_started_ns is None:
+            return
+        self.observe_stage(task, None)
+        self.observe(task, 'HOLD_EXIT', outcome=outcome,
+                     hold_duration_ms=(time.monotonic_ns() - self.hold_started_ns) / 1e6)
+        self.hold_started_ns = None
 
     def heartbeat(self, _, metadata):
         writer = endpoint(self.node, '/amr/rviz_heartbeat', 'amr_rviz')
@@ -155,6 +193,7 @@ class NavigationTasks:
                 and time.monotonic() - self.rviz_seen < .8))
 
     def dispatch(self, task):
+        previous_native_id = task.native_id
         task.native_id = native_id = secrets.token_bytes(16)
         task.child_id = None
         task.handle = None
@@ -183,6 +222,8 @@ class NavigationTasks:
             self.hold(f'Native goal submission failed: {exc}', confirmation=True)
             return
         pending.add_done_callback(lambda future: self.acceptance(task, native_id, future))
+        if previous_native_id:
+            self.observe(task, 'NATIVE_ACTION_RESTART', previous_native_goal_id=previous_native_id.hex())
 
     def acceptance(self, task, native_id, future):
         handle = None if future.exception() is not None else future.result()
@@ -210,7 +251,10 @@ class NavigationTasks:
         if task.native_kind == WAYPOINTS:
             index = task.offset + feedback.current_waypoint
             if task.current <= index < len(task.poses):
+                previous = task.current
                 task.current = index
+                if previous != index:
+                    self.observe(task, 'WAYPOINT_CHANGED', waypoint=index + 1)
             if task.kind == WAYPOINTS:
                 feedback.current_waypoint = task.current
             else:
@@ -227,6 +271,9 @@ class NavigationTasks:
         task.native_status = {SUCCEEDED: 'succeeded', CANCELED: 'canceled',
                               ABORTED: 'aborted'}.get(status, 'unavailable')
         task.handle = None
+        if status == ABORTED:
+            self.observe(task, 'GOAL_ABORTED', scope='native',
+                         reason='Native Nav2 aborted' if response is not None else 'Result unavailable')
         missed = response.result.missed_waypoints if response and task.native_kind == WAYPOINTS else ()
         if missed:
             task.current = min(task.current, task.offset + min(missed))
@@ -259,6 +306,9 @@ class NavigationTasks:
         self.finished_ns = time.time_ns()
         self.last_result = dict(status=outcome, reason=reason, finished_ns=self.finished_ns)
         print(f'Navigation task {task.kind} {outcome}: {reason}', flush=True)
+        self.observe_hold_exit(task, outcome)
+        terminal = {SUCCEEDED: 'GOAL_SUCCEEDED', CANCELED: 'GOAL_CANCELED'}.get(status, 'GOAL_ABORTED')
+        self.observe(task, terminal, scope='operator', reason=reason)
         self.task = None
         self.resume_ready = False
         task.done.set_result(result)
@@ -287,7 +337,8 @@ class NavigationTasks:
         task = self.task
         if task is None or task.phase == 'canceling':
             return
-        if task.phase != 'paused':
+        entering_hold = task.phase != 'paused'
+        if entering_hold:
             task.stopped_after = time.time_ns()
             task.resume_notice = ''
         if not task.confirmation_required or (confirmation and retire):
@@ -296,6 +347,8 @@ class NavigationTasks:
         task.wait_for_costmap |= wait_for_costmap
         task.retire_native |= retire
         task.phase = 'paused'
+        if entering_hold:
+            self.observe_hold(task, reason)
         if confirmation and retire:
             if task.resume_requested:
                 task.resume_notice = f'Resume cleared · {reason}'
@@ -308,6 +361,8 @@ class NavigationTasks:
         self.resume_ready = False
         if task and task.phase != 'canceling':
             task.phase, task.reason = 'canceling', 'Operator canceled'
+            self.observe(task, 'OPERATOR_CANCEL', reason=task.reason)
+            self.observe_hold_exit(task, 'canceling')
             task.cancel_requested_at = time.monotonic()
             self.cancel_native(task)
 
@@ -315,6 +370,8 @@ class NavigationTasks:
         if self.web_only:
             response.message = 'Use the active Dashboard control session'
             return response
+        if self.task:
+            self.observe(self.task, 'OPERATOR_PAUSE', reason='Operator requested STOP')
         self.hold('Operator requested STOP', confirmation=True, retire=True)
         response.success, response.message = True, 'STOP requested'
         return response
@@ -330,6 +387,7 @@ class NavigationTasks:
             return response
         task.resume_requested = True
         task.resume_notice = ''
+        self.observe(task, 'OPERATOR_RESUME', reason='Resume queued')
         response.success, response.message = True, 'Resume queued; waiting for safe motion'
         return response
 
@@ -355,6 +413,7 @@ class NavigationTasks:
             resume = int.from_bytes(lease[8:16], 'big')
             if stop > task.web_stop_seen:
                 task.web_stop_seen = stop
+                self.observe(task, 'OPERATOR_PAUSE', reason='Dashboard STOP')
                 self.hold('Operator requested STOP', confirmation=True, retire=True)
             if resume > task.web_resume_seen:
                 task.web_resume_seen = resume
@@ -362,6 +421,7 @@ class NavigationTasks:
                         and task.phase == 'paused' and task.confirmation_required):
                     task.resume_requested = True
                     task.resume_notice = ''
+                    self.observe(task, 'OPERATOR_RESUME', reason='Dashboard Resume queued')
 
         if not owner_live:
             self.hold('Operator connection or control authority lost', confirmation=True, retire=True)
@@ -374,31 +434,40 @@ class NavigationTasks:
         if not safe:
             task.recovered_at = 0
             task.resume_waiting = recovery_reason or 'Waiting for safe navigation inputs'
+            self.observe_stage(task, 'WAITING_FOR_SAFE_INPUTS', task.resume_waiting)
             return
         if task.wait_for_costmap and not task.recovered_at:
             task.recovered_at = wall
         if not settled:
             task.resume_waiting = 'Waiting for measured STOP'
+            self.observe_stage(task, 'WAITING_FOR_MEASURED_STOP', task.resume_waiting)
             return
         if task.wait_for_costmap and local_costmap <= task.recovered_at:
             task.resume_waiting = 'Waiting for local costmap update after LiDAR recovery'
+            self.observe_stage(task, 'WAITING_FOR_COSTMAP_UPDATE', task.resume_waiting)
             return
 
         can_continue = task.handle is not None and not task.retire_native
         can_restart = task.accepted and task.handle is None and not any(active.values())
         if not (can_continue or can_restart):
             task.resume_waiting = 'Waiting for the previous native action to settle'
+            self.observe_stage(task, 'WAITING_FOR_NATIVE_ACTION', task.resume_waiting)
             return
         self.resume_ready = task.confirmation_required and (owner_live or self.web_only)
         if not owner_live or not (task.resume_requested or automatic and not task.confirmation_required):
+            self.observe_stage(task, 'WAITING_FOR_AUTHORIZATION')
             return
         if can_restart and now < task.retry_at and not task.resume_requested:
+            self.observe_stage(task, 'WAITING_FOR_RETRY')
             return
         task.command_after_ns = wall
         task.phase = 'running'
         task.reason = ''
         if task.resume_requested:
             task.resume_notice = 'Resume applied'
+        else:
+            self.observe(task, 'AUTO_RECOVERY', native_restart=can_restart, reason='Recovery conditions met')
+        self.observe_hold_exit(task, 'operator_resume' if task.resume_requested else 'automatic')
         task.confirmation_required = task.resume_requested = False
         task.wait_for_costmap = False
         task.recovered_at = 0
