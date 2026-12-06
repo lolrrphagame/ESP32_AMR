@@ -14,7 +14,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from amr_ground_protocol import (AuthorityError, CLOCK_OFFSET_NS, DDSStamp, DEADMAN_NS, NS,
+from amr_ground_protocol import (AuthorityError, DDSStamp, DEADMAN_NS, NS,
                                  SOURCE_TOPICS, WallClockGuard, command_qos, token_valid)
 from amr_navigation_link import FeedbackWindow, is_web_goal, web_goal_owned
 from amr_nav2_peer import PeerSocket

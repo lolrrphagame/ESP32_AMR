@@ -4,7 +4,6 @@ import argparse
 import json
 import math
 import sys
-import time
 
 from amr_motor_uart import (
     CPR, WHEEL_RADIUS_M, WHEEL_SEPARATION_M, UART_BAUD, UART_TIMEOUT_S,

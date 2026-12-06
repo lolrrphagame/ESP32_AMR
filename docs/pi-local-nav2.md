@@ -42,7 +42,7 @@ With the previous terminals closed and motor power isolated, run on the **laptop
 
 ```bash
 cd ~/amr_phase_v3_work/ESP32_AMR
-git switch phase6d-nav2-stable
+git switch --detach 1dbf01fc70706b2c2949bcc25d6feb65485fe8ef
 PI_HOST=ubuntu@192.168.50.11
 scp amr_nav2_peer.py "$PI_HOST:~/amr_uart_v33/"
 scp tools/amr_cmd_vel_adapter.py "$PI_HOST:~/amr_uart_v33/tools/"
@@ -58,7 +58,7 @@ These commands target the existing Phase 6D.8 Pi installation, Humble system Pyt
 
 ```bash
 cd ~/amr_phase_v3_work/ESP32_AMR
-git switch phase6d-nav2-stable
+git switch --detach 1dbf01fc70706b2c2949bcc25d6feb65485fe8ef
 source /opt/ros/humble/setup.bash
 mkdir -p build
 includes=(/opt/ros/humble/include/*/)

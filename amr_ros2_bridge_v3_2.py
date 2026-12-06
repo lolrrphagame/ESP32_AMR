@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Guarded AMR ground and raised-wheel commissioning bridge for ROS 2 Humble."""
 import argparse
-from dataclasses import dataclass
 import json
 import math
 import os
