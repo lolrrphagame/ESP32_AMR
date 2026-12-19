@@ -14,13 +14,13 @@ from amr_diagnostics import JsonlDiagnostics
 from amr_ground_protocol import DEADMAN_NS, NS
 from amr_navigation_bridge import (NavigationBridge, PiScanObserver,
                                    bridge_tick_fields, optional_scan_observer)
+from amr_motor_uart import MotorFeedback
 from amr_navigation_link import COMMAND_FRAME, VelocitySample, ZERO_TWIST
-from amr_ros2_bridge_v3 import Uart
-from test_amr_ros2_bridge_v3 import Clock
-from test_amr_uart_startup import Firmware33
+from amr_motor_uart import Uart
+from _fakes import Clock, Firmware
 
 
-class DelayedFirmware(Firmware33):
+class DelayedFirmware(Firmware):
     """Model a slow existing Q transaction without adding any UART traffic."""
     def write(self, frame):
         if frame.startswith(b'Q\r'):
@@ -60,8 +60,14 @@ def run_scenario(directory=None):
         clock.seconds += .06
         bridge.tick()
     status = bridge.status()
-    with patch('amr_ros2_bridge_v3_1.time.sleep',
-               side_effect=lambda seconds: setattr(clock, 'seconds', clock.seconds + seconds)):
+    # WheelDrive.shutdown(stationary=True) calls MotorFeedback.verify_stationary_stop(),
+    # whose settle-and-confirm loop defaults to the real time.sleep (its default
+    # argument is bound once, at import time, so patching the time module's sleep
+    # attribute afterwards has no effect on it). Swap that bound default for one
+    # that advances this test's fake clock, so the loop's deadline is reached
+    # through simulated time instead of a real multi-second wait.
+    with patch.object(MotorFeedback.verify_stationary_stop, '__defaults__',
+                      (lambda seconds: setattr(clock, 'seconds', clock.seconds + seconds),)):
         result = bridge.shutdown(stationary=True)
     if log:
         log.close()
@@ -102,7 +108,7 @@ class PiDiagnosticsTest(unittest.TestCase):
                 with self.subTest(manual=manual, diagnostics=enabled), \
                         tempfile.TemporaryDirectory() as directory:
                     clock = RuntimeClock()
-                    serial = Firmware33(clock)
+                    serial = Firmware(clock)
                     bridge_class = ManualBridge if manual else NavigationBridge
 
                     @contextmanager
@@ -207,7 +213,7 @@ class PiDiagnosticsTest(unittest.TestCase):
 
     def test_rejection_causes_are_recorded_without_extra_uart_reads(self):
         clock = Clock()
-        serial = Firmware33(clock)
+        serial = Firmware(clock)
         with tempfile.TemporaryDirectory() as directory:
             log = JsonlDiagnostics('amr_navigation_bridge', directory=directory)
             bridge = NavigationBridge(Uart(serial, clock.now), monotonic=clock.now, wall_ns=clock.wall,
@@ -245,7 +251,7 @@ class PiDiagnosticsTest(unittest.TestCase):
 
     def test_direction_and_low_speed_inhibitions_have_distinct_causes(self):
         clock = Clock()
-        serial = Firmware33(clock)
+        serial = Firmware(clock)
         with tempfile.TemporaryDirectory() as directory:
             log = JsonlDiagnostics('amr_navigation_bridge', directory=directory)
             bridge = NavigationBridge(Uart(serial, clock.now), monotonic=clock.now, wall_ns=clock.wall,
@@ -282,7 +288,7 @@ class PiDiagnosticsTest(unittest.TestCase):
 
     def test_uart_timeout_is_logged_with_only_existing_stop_verification_queries(self):
         clock = Clock()
-        serial = Firmware33(clock)
+        serial = Firmware(clock)
         with tempfile.TemporaryDirectory() as directory:
             log = JsonlDiagnostics('amr_navigation_bridge', directory=directory)
             bridge = NavigationBridge(Uart(serial, clock.now), monotonic=clock.now, wall_ns=clock.wall,
@@ -306,7 +312,7 @@ class PiDiagnosticsTest(unittest.TestCase):
 
     def test_recovered_uart_transport_does_not_clear_a_latched_timeout(self):
         clock = Clock()
-        serial = Firmware33(clock)
+        serial = Firmware(clock)
         with tempfile.TemporaryDirectory() as directory:
             log = JsonlDiagnostics('amr_navigation_bridge', directory=directory)
             bridge = NavigationBridge(Uart(serial, clock.now), monotonic=clock.now, wall_ns=clock.wall,

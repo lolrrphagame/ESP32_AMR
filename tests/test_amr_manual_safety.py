@@ -3,11 +3,10 @@ import math
 from types import SimpleNamespace
 
 from amr_manual_safety import SCAN_MAX_AGE_NS, safe_directions, scan_stamp
+from amr_motor_uart import State, Uart
 from amr_navigation_bridge import ManualBridge
 from amr_navigation_link import VelocitySample, ZERO_TWIST
-from amr_ros2_bridge_v3 import State, Uart
-from test_amr_ros2_bridge_v3 import Clock
-from test_amr_uart_startup import Firmware33
+from _fakes import Clock, Firmware
 
 FORWARD = (.045, 0., 0., 0., 0., 0.)
 REVERSE = (-.045, 0., 0., 0., 0., 0.)
@@ -16,7 +15,7 @@ REVERSE = (-.045, 0., 0., 0., 0., 0.)
 class Controls:
     def __init__(self):
         self.clock = Clock()
-        self.firmware = Firmware33(self.clock)
+        self.firmware = Firmware(self.clock)
         self.bridge = ManualBridge(Uart(self.firmware, self.clock.now), monotonic=self.clock.now,
                                    wall_ns=self.clock.wall, sleep=self.advance, report=lambda _: None)
         self.bridge.start()

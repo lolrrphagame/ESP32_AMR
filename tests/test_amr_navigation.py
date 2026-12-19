@@ -2,15 +2,14 @@
 import unittest
 
 from amr_ground_protocol import DEADMAN_NS, NS
+from amr_motor_uart import State, Uart
 from amr_navigation_bridge import NavigationBridge
 from amr_navigation_link import COMMAND_FRAME, FeedbackWindow, VelocityReader, VelocitySample, ZERO_TWIST
 from amr_navigation_task import ABORTED, ROUTE, NavigationTasks, Task
 from amr_navigation_velocity import running_session_continuity
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
-from amr_ros2_bridge_v3 import State, Uart
-from test_amr_ros2_bridge_v3 import Clock
-from test_amr_uart_startup import Firmware33
+from _fakes import Clock, Firmware
 
 
 class NavigationTest(unittest.TestCase):
@@ -18,7 +17,7 @@ class NavigationTest(unittest.TestCase):
 
     def setUp(self):
         self.clock = Clock()
-        self.uart = Firmware33(self.clock)
+        self.uart = Firmware(self.clock)
         self.bridge = NavigationBridge(Uart(self.uart, self.clock.now), monotonic=self.clock.now,
                                        wall_ns=self.clock.wall, sleep=self.advance,
                                        report=lambda _: None)
