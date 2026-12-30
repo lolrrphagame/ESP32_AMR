@@ -12,8 +12,8 @@ from unittest.mock import Mock, patch
 from amr_diagnostics import GateTrace, JsonlDiagnostics, dds_timing, optional_log
 from amr_ground_protocol import NS
 from amr_navigation_link import VelocitySample, ZERO_TWIST
-from amr_navigation_task import EXECUTING, FOLLOW_PATH, NAVIGATE, NavigationTasks, Task
-from amr_navigation_velocity import NavigationVelocity
+from amr_navigation_task import BACKUP, EXECUTING, FOLLOW_PATH, NAVIGATE, NavigationTasks, Task
+from amr_navigation_velocity import NavigationVelocity, backup_writers
 
 
 class LaptopDiagnosticsTest(TestCase):
@@ -126,7 +126,8 @@ class LaptopDiagnosticsTest(TestCase):
             self.assertLessEqual(len(records), 100)
 
     def gate(self, diagnostics, scan_age_ms, *, valid=True, bridge=True, failed_log=False, command_age_ms=2,
-             velocity=.05):
+             velocity=.05, backup=None, backup_gid=b'behavior', turn=0.,
+             replanned=False):
         wall = 10 * NS
         stamp = Obj(sec=9, nanosec=0)
         task = Task(NAVIGATE, Obj(goal_id=Obj(uuid=bytes(16))), handle=object())
@@ -142,7 +143,11 @@ class LaptopDiagnosticsTest(TestCase):
         gate.tasks = Obj(task=task, update=Mock(), hold=Mock(), resume_ready=False, automatic_enabled=False,
                          report=lambda: None,
                          last_result=None)
-        gate.status = {FOLLOW_PATH: [Obj(goal_info=Obj(stamp=stamp), status=EXECUTING)]}
+        running = [Obj(goal_info=Obj(stamp=stamp), status=EXECUTING)]
+        if replanned:
+            running.append(Obj(goal_info=Obj(stamp=Obj(sec=9, nanosec=500)), status=EXECUTING))
+        gate.status = {FOLLOW_PATH: running if backup is None else [],
+                       BACKUP: [] if backup is None else running}
         msg = Obj(header=Obj(stamp=Obj(sec=0, nanosec=0), frame_id='laser_frame'),
                   ranges=[1., 1.], range_min=.1, range_max=10., angle_min=-1., angle_max=1.,
                   angle_increment=1., scan_time=.1, time_increment=.05)
@@ -160,6 +165,9 @@ class LaptopDiagnosticsTest(TestCase):
                                      received_timestamp=wall - 1_000_000),
                                 b'controller', 0, '')
         gate.reader = Obj(local_writer=lambda *_: b'controller', read=Mock(return_value=sample))
+        reverse = None if backup is None else VelocitySample(
+            (backup, 0., 0., 0., 0., turn), sample.info, backup_gid, 0, '')
+        gate.backup_reader = Obj(node=None, read=Mock(return_value=reverse))
         gate.drive = drive if bridge else {}
         gate.node = Obj(get_publishers_info_by_topic=lambda _: [])
         gate.bridge_writer = gate.drive_writer = b'bridge'
@@ -181,10 +189,39 @@ class LaptopDiagnosticsTest(TestCase):
         with patch('amr_navigation_velocity.time.time_ns', return_value=wall), \
                 patch('amr_navigation_velocity.time.monotonic', return_value=1.), \
                 patch('amr_navigation_velocity.sole_writer', return_value=b'bridge'), \
+                patch('amr_navigation_velocity.backup_writers', return_value={b'behavior'}), \
                 patch('amr_navigation_velocity.native_goal', return_value=(Obj(stamp=stamp), False)):
             gate.tick()
         self.assertEqual(1, gate.reader.read.call_count)
         return gate
+
+    def test_backup_moves_only_straight_back_from_the_behavior_server(self):
+        gate = self.gate(False, 100, backup=-.045)
+        self.assertEqual((-.045, 0., 0., 0., 0., 0.), gate.send.call_args.args[0])
+        for unsafe in (dict(backup=.045), dict(backup=-.2), dict(backup=-.045, turn=.1),
+                       dict(backup=-.045, backup_gid=b'intruder')):
+            with self.subTest(**unsafe):
+                calls = self.gate(False, 100, **unsafe).send.call_args_list
+                self.assertFalse(any(any(call.args[0]) for call in calls))
+        stale = self.gate(False, 700, backup=-.045)
+        self.assertEqual(ZERO_TWIST, stale.send.call_args.args[0])
+
+    def test_replanned_path_does_not_interrupt_motion(self):
+        # Both the preempted and the new FollowPath goal report EXECUTING briefly.
+        gate = self.gate(False, 100, replanned=True)
+        self.assertEqual((.05, 0., 0., 0., 0., 0.), gate.send.call_args.args[0])
+
+    def test_backup_writers_allow_several_plugins_of_one_local_server(self):
+        def endpoint(name, gid):
+            return Obj(node_name=name, node_namespace='/', endpoint_gid=gid)
+        writers = [endpoint('behavior_server', b'host' + bytes([i])) for i in range(5)]
+        node = Obj(get_name=lambda: 'reader', get_publishers_info_by_topic=lambda _: writers,
+                   get_subscriptions_info_by_topic=lambda _: [endpoint('reader', b'host-r')])
+        self.assertEqual(5, len(backup_writers(node, '/topic')))
+        writers.append(endpoint('other', b'host9'))
+        self.assertEqual(set(), backup_writers(node, '/topic'))
+        writers[:] = [endpoint('behavior_server', b'else1')]
+        self.assertEqual(set(), backup_writers(node, '/topic'))
 
     def test_fresh_stale_missing_and_invalid_scans(self):
         for age, valid, expected in ((100, True, 'fresh'), (700, True, 'stale_scan_header'),

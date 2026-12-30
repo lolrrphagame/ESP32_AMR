@@ -13,10 +13,14 @@ from amr_ground_protocol import (AuthorityError, CLOCK_OFFSET_NS, DDSStamp,
 from amr_manual_safety import SCAN_MAX_AGE_NS
 from amr_navigation_link import (BRIDGE_NODE, COMMAND_FRAME, CONTROLLER_TOPIC, MOTOR_TOPIC, NAVIGATION_STATE,
                                  SOURCE_NODE, ZERO_TWIST, VelocityReader, sole_writer, usable_scan)
-from amr_motor_uart import wheel_targets
+from amr_motor_uart import MAX_LINEAR_MPS, wheel_targets
 
-from amr_navigation_task import (ACCEPTED, ACTIONS, CANCELING, EXECUTING, FOLLOW_PATH,
+from amr_navigation_task import (ACCEPTED, ACTIONS, BACKUP, CANCELING, EXECUTING, FOLLOW_PATH,
                                  NATIVE_PREFIX, NAVIGATE, WAYPOINTS, NavigationTasks)
+
+# behavior_server has its own topic (navigation_servers.launch.py), so the
+# controller remains the only writer on CONTROLLER_TOPIC.
+BACKUP_TOPIC = '/amr/nav2_backup_cmd_vel'
 
 
 def stamp_ns(stamp):
@@ -29,7 +33,8 @@ def goal_id(info):
 
 def native_goal(task, active):
     """Only the dispatched root and (for FollowWaypoints) its pose child can drive."""
-    roots = {key: entries for key, entries in active.items() if entries and key != FOLLOW_PATH}
+    roots = {key: entries for key, entries in active.items()
+             if entries and key not in (FOLLOW_PATH, BACKUP)}
     child = None
     if task and task.kind == WAYPOINTS:
         children = roots.pop(NAVIGATE, ())
@@ -44,7 +49,7 @@ def native_goal(task, active):
             elif child_id != task.child_id:
                 return None, True
     if not roots:
-        return None, bool(active[FOLLOW_PATH]) and task is None
+        return None, bool(active[FOLLOW_PATH] or active[BACKUP]) and task is None
     if task is None or set(roots) != {task.kind} or len(roots[task.kind]) != 1:
         return None, True
     entry = roots[task.kind][0]
@@ -53,6 +58,27 @@ def native_goal(task, active):
     if task.kind == WAYPOINTS:
         return (child.goal_info if child and child.status == entry.status == EXECUTING else None), False
     return (entry.goal_info if entry.status == EXECUTING else None), False
+
+
+def backup_writers(node, topic):
+    """GIDs of the local behavior_server, or nothing if anyone else writes here.
+
+    Every Humble behavior plugin (backup, wait, spin, ...) creates its own
+    publisher, so one behavior_server legitimately owns several endpoints.
+    """
+    writers = node.get_publishers_info_by_topic(topic)
+    if any((w.node_namespace, w.node_name) != ('/', 'behavior_server') for w in writers):
+        return set()
+    # Fast DDS uses the first four GUID bytes for same-host comparison.
+    hosts = {bytes(sub.endpoint_gid)[:4] for sub in node.get_subscriptions_info_by_topic(topic)
+             if (sub.node_namespace, sub.node_name) == ('/', node.get_name())}
+    gids = {bytes(w.endpoint_gid) for w in writers}
+    return gids if all(gid[:4] in hosts for gid in gids) else set()
+
+
+def straight_reverse(components):
+    """BackUp may only stop or drive straight backwards within the motor limit."""
+    return -MAX_LINEAR_MPS <= components[0] <= 0. and not any(components[1:])
 
 
 def running_session_continuity(task, verified_session, drive, drive_writer, bridge_writer):
@@ -87,6 +113,7 @@ class NavigationVelocity:
         self.diag = optional_log(SOURCE_NODE)
         self.trace = GateTrace(self.diag) if self.diag else None
         self.reader = VelocityReader(reader_node, Twist, CONTROLLER_TOPIC, library)
+        self.backup_reader = VelocityReader(reader_node, Twist, BACKUP_TOPIC, library)
         self.publisher = node.create_publisher(TwistStamped, MOTOR_TOPIC, command_qos())
         self.readiness = node.create_publisher(String, NAVIGATION_STATE, qos_profile_action_status_default)
         self.twist_message, self.string_message = TwistStamped, String
@@ -166,7 +193,7 @@ class NavigationVelocity:
 
     @staticmethod
     def action_name(name):
-        return name if name == FOLLOW_PATH else NATIVE_PREFIX + name
+        return name if name in (FOLLOW_PATH, BACKUP) else NATIVE_PREFIX + name
 
     def actions(self, name, message):
         self.status[name] = [entry for entry in message.status_list
@@ -362,7 +389,16 @@ class NavigationVelocity:
 
         info, forbidden = native_goal(task, active)
         following = [entry.goal_info for entry in active[FOLLOW_PATH] if entry.status == EXECUTING]
-        follow = following[0] if len(following) == 1 else None
+        # BackUp (behavior_server) is a second, equally trusted source of
+        # motion: it only ever runs as a recovery step of an already-
+        # authorized root mission (see native_goal()), never on its own.
+        backing_up = [entry.goal_info for entry in active[BACKUP] if entry.status == EXECUTING]
+        reversing = not following and len(backing_up) == 1
+        # A replanned path preempts FollowPath: until the controller picks it up,
+        # both goals of the same mission report EXECUTING. Follow the newest one,
+        # because a gap here would command an unnecessary measured STOP.
+        follow = backing_up[0] if reversing else max(
+            following, key=lambda goal: stamp_ns(goal.stamp), default=None)
         stationary = self.stationary_only or drive.get('stationary_only')
         nav_ok = self.lifecycle_ready(now) and controller is not None
         scan_age = wall - self.scan_stamp
@@ -395,11 +431,18 @@ class NavigationVelocity:
             problems.append(drive.get('last_revoke_reason') or 'Motor command watchdog stopped motion')
 
         last_command = self.last_controller_stamp
-        sample = self.reader.read()
+        # Take both topics every tick so neither can hand over a stale sample.
+        sample, backup_sample = self.reader.read(), self.backup_reader.read()
+        trusted = {controller}
+        if reversing:
+            sample = backup_sample
+            trusted = backup_writers(self.backup_reader.node, BACKUP_TOPIC) if sample else set()
         command = None
-        rejection = 'unexpected_writer' if self.trace and sample and sample.gid != controller else None
+        accepted = bool(sample) and sample.gid in trusted and (
+            not reversing or straight_reverse(sample.components))
+        rejection = 'unexpected_writer' if self.trace and sample and not accepted else None
         command_wall = wall
-        if sample and sample.gid == controller:
+        if accepted:
             try:
                 command_wall = time.time_ns()
                 stamp = DDSStamp.read(sample.info, command_wall)

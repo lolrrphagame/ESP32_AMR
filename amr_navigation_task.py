@@ -13,8 +13,16 @@ NAVIGATE = '/navigate_to_pose'
 ROUTE = '/navigate_through_poses'
 WAYPOINTS = '/follow_waypoints'
 FOLLOW_PATH = '/follow_path'
+# behavior_server's BackUp recovery action. Tracked the same way as
+# FOLLOW_PATH (a native, non-root action): the velocity gate trusts its
+# EXECUTING status as a second, equally valid reason to pass velocity
+# through, alongside FollowPath, while the owning root task (NAVIGATE/
+# ROUTE/WAYPOINTS) is still the authorized one. It is deliberately not a
+# ROOT: the operator never dispatches it directly, the BT does, as part of
+# an already-authorized mission's own recovery step.
+BACKUP = '/backup'
 ROOTS = (NAVIGATE, ROUTE, WAYPOINTS)
-ACTIONS = (*ROOTS, FOLLOW_PATH)
+ACTIONS = (*ROOTS, FOLLOW_PATH, BACKUP)
 NATIVE_PREFIX = '/amr/native'
 ACCEPTED, EXECUTING, CANCELING, SUCCEEDED, CANCELED, ABORTED = range(1, 7)
 ACK_TIMEOUT_S = 3.
